@@ -270,6 +270,10 @@
          « Actif pour encore 55:10 ») — sans lui, les deux se lisaient collés et imprécis, comme
          si « 55:10 » était l'heure plutôt qu'une durée restante (retour David, 2026-09-18). -->
     <string name="timer_countdown_connector">pour encore</string>
+    <string name="timer_start_issue_title">Pas démarré comme demandé</string>
+    <string name="timer_start_not_started">La prise n\'a pas répondu : elle n\'a pas été allumée. Vérifie qu\'elle est alimentée et sur le même réseau Wi-Fi, puis réessaie.</string>
+    <string name="timer_start_cutoff_switched_off">La coupure automatique n\'a pas pu être installée sur la prise. Elle a été rééteinte plutôt que laissée allumée sans coupure. Réessaie.</string>
+    <string name="timer_start_cutoff_still_on">La coupure automatique n\'a pas pu être installée, et la prise n\'a pas pu être rééteinte. Elle est ALLUMÉE sans aucune coupure automatique : éteins-la toi-même.</string>
     <string name="state_idle">Éteint</string>
     <!-- Encore utilisé par le badge d'état de l'écran Détail (StatusBadge), qui n'a pas besoin
          de distinguer minuteur/présence/planning comme le faisait la tuile du Tableau. -->
@@ -474,6 +478,9 @@
     <string name="planning_empty">Aucun planning.</string>
     <string name="planning_add">Ajouter un planning</string>
     <string name="planning_limit_reached">Maximum de 10 plannings atteint.</string>
+    <string name="planning_script_limit_reached">Cet appareil n\'a plus de place pour un script de coupure de plus. Enregistre le planning sans seuil, ou supprime un planning qui en a un.</string>
+    <string name="planning_error_threshold_unread">Le seuil de coupure de ce planning n\'a pas pu être relu sur la prise : rien n\'a été modifié. Rouvre cet écran quand la prise répond, puis réessaie.</string>
+    <string name="planning_row_threshold_unread">Seuil de coupure pas encore relu : modification et pause indisponibles pour l\'instant.</string>
     <string name="planning_delete">Supprimer le planning</string>
     <string name="planning_delete_title">Supprimer ce planning ?</string>
     <string name="planning_delete_message">Le planning %1$s sera retiré de la prise.</string>
@@ -539,7 +546,7 @@
     <string name="backup_import_confirm_ok">Remplacer</string>
     <string name="backup_export_success">Configuration exportée.</string>
     <string name="backup_export_error">Échec de l\'export.</string>
-    <string name="backup_import_success">Configuration restaurée.</string>
+    <string name="backup_import_success">Configuration restaurée. Si vous utilisez ntfy, ressaisissez votre sujet dans les Réglages : il ne fait pas partie de l\'export.</string>
     <string name="backup_import_invalid">Fichier invalide ou incompatible.</string>
     <string name="backup_import_error">Échec de l\'import.</string>
 

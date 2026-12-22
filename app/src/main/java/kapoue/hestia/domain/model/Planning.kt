@@ -52,6 +52,14 @@ data class Planning(
     val once: Boolean get() = date != null
     val isPresence: Boolean get() = marginMinutes != null
 
+    /**
+     * Vrai si ce planning a un script de coupure sur l'appareil mais que son seuil n'a pas pu
+     * être relu (lecture du script ratée). Le seuil existe, on ne le connaît simplement pas : tant
+     * que c'est le cas, le planning ne doit être ni modifié, ni mis en pause, ni réécrit — tous
+     * recopient [cutoffThresholdW], et le recopier vide supprimerait la coupure sans rien dire.
+     */
+    val thresholdUnread: Boolean get() = cutoffScriptId != null && cutoffThresholdW == null
+
     /** Instant de fin réel d'un planning Unique (lendemain si le créneau passe minuit). */
     internal fun onceEndAt(onceDate: LocalDate): LocalDateTime = onceEndAt(startHour, startMinute, endHour, endMinute, onceDate)
 }
@@ -123,6 +131,12 @@ sealed interface CreatePlanningResult {
 
     /** Le nombre maximum de plannings par appareil est atteint. */
     data object LimitReached : CreatePlanningResult
+
+    /** L'appareil n'a plus de place pour le script de coupure sur seuil de ce planning. */
+    data object ScriptLimitReached : CreatePlanningResult
+
+    /** Le seuil de coupure du planning à modifier n'a pas pu être relu : rien n'est écrit. */
+    data object ThresholdUnread : CreatePlanningResult
 
     /** Échec réseau/RPC : l'appareil n'a pas répondu comme attendu. */
     data object Error : CreatePlanningResult

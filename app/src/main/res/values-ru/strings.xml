@@ -266,6 +266,10 @@
     <string name="state_active">Включено</string>
     <!-- Inséré entre le libellé d'état et le compte à rebours (« Включено ещё 55:10 »). -->
     <string name="timer_countdown_connector">ещё</string>
+    <string name="timer_start_issue_title">Запуск прошёл не так, как нужно</string>
+    <string name="timer_start_not_started">Розетка не ответила, поэтому не была включена. Проверь, что она подключена к питанию и находится в той же сети Wi-Fi, и попробуй ещё раз.</string>
+    <string name="timer_start_cutoff_switched_off">Не удалось установить автоматическое отключение на розетке. Она была выключена, чтобы не оставлять её включённой без отключения. Попробуй ещё раз.</string>
+    <string name="timer_start_cutoff_still_on">Не удалось установить автоматическое отключение, и выключить розетку тоже не удалось. Она ВКЛЮЧЕНА без автоматического отключения: выключи её вручную.</string>
     <string name="state_idle">Выключено</string>
     <string name="state_planned">По расписанию</string>
     <string name="state_presence">Присутствие</string>
@@ -459,6 +463,9 @@
     <string name="planning_empty">Нет расписаний.</string>
     <string name="planning_add">Добавить расписание</string>
     <string name="planning_limit_reached">Достигнут максимум — 10 расписаний.</string>
+    <string name="planning_script_limit_reached">На этом устройстве больше нет места для ещё одного скрипта отключения. Сохрани расписание без порога или удали расписание с порогом.</string>
+    <string name="planning_error_threshold_unread">Порог отключения этого расписания не удалось прочитать с розетки, поэтому ничего не изменено. Открой этот экран снова, когда розетка ответит, и попробуй ещё раз.</string>
+    <string name="planning_row_threshold_unread">Порог отключения ещё не прочитан: изменение и пауза пока недоступны.</string>
     <string name="planning_delete">Удалить расписание</string>
     <string name="planning_delete_title">Удалить это расписание?</string>
     <string name="planning_delete_message">Расписание %1$s будет удалено с розетки.</string>
@@ -522,7 +529,7 @@
     <string name="backup_import_confirm_ok">Заменить</string>
     <string name="backup_export_success">Конфигурация экспортирована.</string>
     <string name="backup_export_error">Не удалось экспортировать.</string>
-    <string name="backup_import_success">Конфигурация восстановлена.</string>
+    <string name="backup_import_success">Конфигурация восстановлена. Если ты используешь ntfy, введи тему заново в Настройках: она не входит в экспорт.</string>
     <string name="backup_import_invalid">Файл повреждён или несовместим.</string>
     <string name="backup_import_error">Не удалось импортировать.</string>
 

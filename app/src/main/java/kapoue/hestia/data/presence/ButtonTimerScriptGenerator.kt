@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
@@ -80,11 +81,11 @@ object ButtonTimerScriptGenerator {
      * [blocked] : plages où un appui bouton ne doit **pas** armer de minuteur (conflit bouton /
      * présence, voir BACKLOG.md § Conflit minuteur bouton / présence, 2026-08-24) — poussées par
      * `DeviceRepository.applyPresenceChannel` à chaque création/modification/suppression d'une
-     * présence sur ce canal, vide si aucune présence ne le gouverne. [blockedOffToday] : jour
-     * (`Math.floor(unixtime/86400)`, calculé côté script pour rester cohérent avec sa propre
-     * horloge) où le blocage ci-dessus doit être ignoré malgré tout — poussé par
-     * `DeviceRepository.stopPresenceForToday`, s'auto-annule le lendemain sans action requise
-     * (le jour ne correspond plus), sur le même principe que `STATE[i].day` côté présence.
+     * présence sur ce canal, vide si aucune présence ne le gouverne. [blockedOffUntil] : instant
+     * Unix jusqu'auquel le blocage est ignoré (voir [evalSetBlockedOffToday]) ; a remplacé le
+     * 2026-12-22 `blockedOffToday`, un jour UTC qui changeait en pleine nuit. Calculé côté script
+     * pour rester cohérent avec sa propre horloge, poussé par
+     * `DeviceRepository.stopPresenceForToday`, sans effet une fois passé.
      */
     data class ChannelConfig(
         val switchId: Int,
@@ -92,7 +93,7 @@ object ButtonTimerScriptGenerator {
         val thresholdW: Int?,
         val name: String,
         val blocked: List<PresenceWindow> = emptyList(),
-        val blockedOffToday: Int? = null,
+        val blockedOffUntil: Long? = null,
         /** Faux = pas de notif de fin de minuteur (`ne: false` dans le script). */
         val notifyEnd: Boolean = true,
         /** Faux = pas de notif de coupure sur seuil (`nc: false`) ; la coupure a lieu quand même. */
@@ -118,10 +119,10 @@ object ButtonTimerScriptGenerator {
         val graceSec = if (c.durationSec == null) UNLIMITED_GRACE_SEC else 0
         val durationLiteral = c.durationSec?.toString() ?: "null"
         val thresholdLiteral = c.thresholdW?.toString() ?: "null"
-        val blockedOffTodayLiteral = if (c.blockedOffToday != null) ", blockedOffToday: ${c.blockedOffToday}" else ""
+        val blockedOffLiteral = if (c.blockedOffUntil != null) ", blockedOffUntil: ${c.blockedOffUntil}" else ""
         return "{ switchId: ${c.switchId}, durationSec: $durationLiteral, thresholdW: $thresholdLiteral, " +
             "belowSec: $BELOW_SEC, graceSec: $graceSec, name: \"${NtfyScriptSupport.jsString(c.name)}\", " +
-            "blocked: ${blockedLiteral(c.blocked)}$blockedOffTodayLiteral" +
+            "blocked: ${blockedLiteral(c.blocked)}$blockedOffLiteral" +
             "${if (c.notifyEnd) "" else ", ne: false"}${if (c.notifyCutoff) "" else ", nc: false"} }"
     }
 
@@ -193,10 +194,7 @@ object ButtonTimerScriptGenerator {
         function isBlockedNow(cfg) {
           let sys = Shelly.getComponentStatus("sys");
           if (!sys || !sys.unixtime) return false;
-          if (cfg.blockedOffToday !== undefined && cfg.blockedOffToday !== null) {
-            let day = Math.floor(sys.unixtime / 86400);
-            if (cfg.blockedOffToday === day) return false;
-          }
+          if (cfg.blockedOffUntil && sys.unixtime < cfg.blockedOffUntil) return false;
           if (!cfg.blocked || cfg.blocked.length === 0) return false;
           let d = new Date(sys.unixtime * 1000);
           let now = d.getHours() * 60 + d.getMinutes();
@@ -324,6 +322,7 @@ object ButtonTimerScriptGenerator {
           let keptState = [];
           let oldBlocked = null;
           let oldBlockedOffToday = null;
+          let oldBlockedOffUntil = null;
           for (let i = 0; i < CFG.length; i++) {
             if (CFG[i].switchId !== ${config.switchId}) {
               kept.push(CFG[i]);
@@ -331,11 +330,13 @@ object ButtonTimerScriptGenerator {
             } else {
               if (CFG[i].blocked !== undefined) oldBlocked = CFG[i].blocked;
               if (CFG[i].blockedOffToday !== undefined) oldBlockedOffToday = CFG[i].blockedOffToday;
+              if (CFG[i].blockedOffUntil !== undefined) oldBlockedOffUntil = CFG[i].blockedOffUntil;
             }
           }
           let fresh = ${channelLiteral(config)};
           if (oldBlocked !== null) fresh.blocked = oldBlocked;
           if (oldBlockedOffToday !== null) fresh.blockedOffToday = oldBlockedOffToday;
+          if (oldBlockedOffUntil !== null) fresh.blockedOffUntil = oldBlockedOffUntil;
           kept.push(fresh);
           keptState.push($FRESH_STATE);
           CFG = kept;
@@ -361,6 +362,7 @@ object ButtonTimerScriptGenerator {
             if (CFG[i].switchId === $switchId) {
               CFG[i].blocked = ${blockedLiteral(windows)};
               delete CFG[i].blockedOffToday;
+              delete CFG[i].blockedOffUntil;
               return "ok";
             }
           }
@@ -370,19 +372,21 @@ object ButtonTimerScriptGenerator {
 
     /**
      * Code `Script.Eval` pour suspendre le blocage du canal [switchId] pour la journée en cours
-     * uniquement — poussé par `DeviceRepository.stopPresenceForToday`. Calcule le jour lui-même
-     * (`Math.floor(sys.unixtime/86400)`, horloge du script) plutôt que de le recevoir de Kotlin :
-     * reste cohérent avec la comparaison faite dans `isBlockedNow`, quelle que soit l'horloge du
-     * téléphone. S'auto-annule le lendemain (le jour ne correspond plus), rien à nettoyer.
+     * uniquement — poussé par `DeviceRepository.stopPresenceForToday`. Calcule l'échéance lui-même
+     * (horloge du script, voir `PresenceScriptGenerator.standDownEndJs` : même échéance que la
+     * coupure de la présence) plutôt que de la recevoir de Kotlin : reste cohérent avec
+     * `isBlockedNow`, quelle que soit l'horloge du téléphone. S'annule seul une fois l'échéance
+     * passée, rien à nettoyer. `blockedOffToday` (jour UTC) reste écrit pour un script déployé
+     * avant le 2026-12-22, au cas où sa réécriture juste après échouerait.
      */
     fun evalSetBlockedOffToday(switchId: Int): String = """
         (function () {
           let sys = Shelly.getComponentStatus("sys");
           if (!sys || !sys.unixtime) return "no_time";
-          let day = Math.floor(sys.unixtime / 86400);
           for (let i = 0; i < CFG.length; i++) {
             if (CFG[i].switchId === $switchId) {
-              CFG[i].blockedOffToday = day;
+              CFG[i].blockedOffUntil = ${PresenceScriptGenerator.standDownEndJs("(CFG[i].blocked || [])", "null")};
+              CFG[i].blockedOffToday = Math.floor(sys.unixtime / 86400);
               return "ok";
             }
           }
@@ -484,10 +488,12 @@ object ButtonTimerScriptGenerator {
             val durationSec = obj["durationSec"]?.jsonPrimitive?.intOrNull
             val thresholdW = obj["thresholdW"]?.jsonPrimitive?.intOrNull
             val blocked = (obj["blocked"] as? JsonArray)?.mapNotNull { parseBlockedWindow(it) }.orEmpty()
-            val blockedOffToday = obj["blockedOffToday"]?.jsonPrimitive?.intOrNull
+            // Un ancien `blockedOffToday` (jour UTC) n'est pas repris : il valait au plus pour la
+            // journée en cours.
+            val blockedOffUntil = obj["blockedOffUntil"]?.jsonPrimitive?.longOrNull
             val notifyEnd = obj["ne"]?.jsonPrimitive?.booleanOrNull ?: true
             val notifyCutoff = obj["nc"]?.jsonPrimitive?.booleanOrNull ?: true
-            ChannelConfig(switchId, durationSec, thresholdW, name, blocked, blockedOffToday, notifyEnd, notifyCutoff)
+            ChannelConfig(switchId, durationSec, thresholdW, name, blocked, blockedOffUntil, notifyEnd, notifyCutoff)
         }
         configs to stateArr.toString()
     }.getOrNull()

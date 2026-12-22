@@ -45,6 +45,7 @@ import kapoue.hestia.data.rpc.model.SwitchStatusResult
 import kapoue.hestia.di.ApplicationScope
 import kapoue.hestia.domain.model.CloudInfo
 import kapoue.hestia.domain.model.CreatePlanningResult
+import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.FirmwareCheckResult
 import kapoue.hestia.domain.model.LedNightModeState
@@ -66,6 +67,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -637,14 +640,34 @@ class DeviceRepository @Inject constructor(
      * ajouté seulement sur `startTimer`, laissant la prise éteinte après avoir coupé la présence.
      * [seconds] null = sans limite de durée. Les deux peuvent être absents : simple allumage, sans
      * aucune limite automatique, comme la bascule de la tuile.
+     *
+     * @return ce qui s'est réellement passé sur l'appareil — à montrer à l'utilisateur dès que ce
+     * n'est pas [TimerStartResult.Started] (voir [TimerStartResult]).
      */
-    suspend fun dispatchStartTimer(device: Device, seconds: Int?, thresholdW: Int?, detail: String?) {
-        when {
+    suspend fun dispatchStartTimer(device: Device, seconds: Int?, thresholdW: Int?, detail: String?): TimerStartResult {
+        val result = when {
             seconds == null && thresholdW != null -> startUnlimitedChargeTimer(device, thresholdW)
             seconds != null && thresholdW != null -> startChargeTimer(device, seconds, thresholdW, detail)
-            seconds != null -> startTimer(device, seconds, detail)
-            else -> userToggle(device, on = true)
+            seconds != null -> startedOrNot(startTimer(device, seconds, detail))
+            else -> startedOrNot(userToggle(device, on = true))
         }
+        if (result != TimerStartResult.Started) {
+            logger.warn(DiagnosticLogger.RPC, "Minuteur ${device.ipAddress}#${device.switchId} : $result")
+        }
+        return result
+    }
+
+    private fun startedOrNot(result: RpcResult<*>): TimerStartResult =
+        if (result is RpcResult.Success) TimerStartResult.Started else TimerStartResult.NotStarted
+
+    /**
+     * La prise vient d'être allumée mais sa coupure sur seuil n'a pas pu être installée : on la
+     * rééteint plutôt que de la laisser allumée sans la coupure demandée. Éteindre annule aussi
+     * un éventuel minuteur natif.
+     */
+    private suspend fun switchOffForMissingCutoff(ip: String, device: Device): TimerStartResult {
+        val off = rpcClient.setSwitch(ip, device.switchId, on = false)
+        return if (off is RpcResult.Success) TimerStartResult.CutoffMissingSwitchedOff else TimerStartResult.CutoffMissingStillOn
     }
 
     /**
@@ -677,6 +700,25 @@ class DeviceRepository @Inject constructor(
 
     /** Sujet ntfy si le service est activé, sinon null — condition unique à tester partout. */
     private fun ntfyTopic(): String? = if (appPreferences.ntfyEnabled.value) appPreferences.ntfyTopic.value else null
+
+    /**
+     * Vrai si ntfy n'a **jamais** été réglé sur cette installation (voir
+     * [AppPreferences.ntfyNeverSet]) : neuve, réinstallée, ou tout juste importée — l'export ne
+     * contient pas le sujet ntfy, qui est un secret.
+     *
+     * Règle (2026-12-22) : une telle installation ne réécrit **rien** de ce qui touche ntfy sur
+     * les appareils de sa propre initiative — rattrapage au premier contact, choix des
+     * notifications, mise à niveau des textes, sujet du relais fumée. Elle laisse en place ce
+     * qu'une autre installation y a posé. Sans cette règle, un second téléphone (ou le même après
+     * un import) retirait sans prévenir les notifications des plannings et du minuteur de bouton,
+     * et effaçait le sujet du relais des alarmes fumée. Le premier vrai réglage (ntfy activé avec
+     * un sujet) fait passer la génération à 1, et la resynchronisation normale reprend la main.
+     *
+     * Limite connue : créer ou modifier soi-même un planning, un minuteur de bouton ou une
+     * présence depuis une telle installation les réécrit sans ntfy — d'où le rappel, à l'import,
+     * de ressaisir le sujet.
+     */
+    private fun ntfyNeverSetHere(): Boolean = appPreferences.ntfyNeverSet
 
     /**
      * Déploie (ou met à jour) le script partagé qui notifie la fin naturelle d'un minuteur sans
@@ -730,10 +772,10 @@ class DeviceRepository @Inject constructor(
      * avant la fin si `apower` reste sous [thresholdW] pendant 60 s. Réservé aux prises qui
      * mesurent la puissance.
      */
-    suspend fun startChargeTimer(device: Device, seconds: Int, thresholdW: Int, detail: String?): RpcResult<Unit> {
+    suspend fun startChargeTimer(device: Device, seconds: Int, thresholdW: Int, detail: String?): TimerStartResult {
         // 1. Minuteur natif (durée max + compte à rebours).
         val (ip, set) = withIp(device) { i -> rpcClient.setSwitch(i, device.switchId, on = true, toggleAfterSec = seconds) }
-        set.errorOrNull()?.let { return it }
+        if (set !is RpcResult.Success) return TimerStartResult.NotStarted
 
         // 2. Ce canal dans le script superviseur de coupure — les autres canaux qu'il surveille
         // éventuellement déjà ne sont jamais touchés (voir upsertChargeSupervisorChannel).
@@ -743,10 +785,12 @@ class DeviceRepository @Inject constructor(
         val config = ChargeScriptGenerator.ChannelConfig(
             device.switchId, thresholdW, graceSec = 0, device.name, endBody, notifyCutoff = device.notifies(NotifyKind.CUTOFF),
         )
-        upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device)).errorOrNull()?.let { return it }
+        if (upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device)) !is RpcResult.Success) {
+            return switchOffForMissingCutoff(ip, device)
+        }
 
         rememberPendingTimer(device.id, seconds, detail, thresholdW = thresholdW)
-        return RpcResult.Success(Unit)
+        return TimerStartResult.Started
     }
 
     /**
@@ -758,16 +802,21 @@ class DeviceRepository @Inject constructor(
      * Pas de fin naturelle à notifier ici (pas de minuteur natif), donc [ChargeScriptGenerator.
      * ChannelConfig.endBody] vide.
      */
-    suspend fun startUnlimitedChargeTimer(device: Device, thresholdW: Int): RpcResult<Unit> {
+    suspend fun startUnlimitedChargeTimer(device: Device, thresholdW: Int): TimerStartResult {
         val (ip, set) = withIp(device) { i -> rpcClient.setSwitch(i, device.switchId, on = true) }
-        set.errorOrNull()?.let { return it }
+        if (set !is RpcResult.Success) return TimerStartResult.NotStarted
 
         cleanupLegacyChargeScripts(ip, device)
         val config = ChargeScriptGenerator.ChannelConfig(
             device.switchId, thresholdW, graceSec = UNLIMITED_CHARGE_GRACE_SEC, device.name, endBody = "",
             notifyCutoff = device.notifies(NotifyKind.CUTOFF),
         )
-        return upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device))
+        // Sans limite de durée, la coupure sur seuil est la seule chose qui éteindra la prise :
+        // si elle n'est pas en place, la prise resterait allumée pour toujours.
+        if (upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device)) !is RpcResult.Success) {
+            return switchOffForMissingCutoff(ip, device)
+        }
+        return TimerStartResult.Started
     }
 
     /**
@@ -1606,6 +1655,29 @@ class DeviceRepository @Inject constructor(
         date: LocalDate? = null,
         cutoffThresholdW: Int? = null,
         marginMinutes: Int? = null,
+    ): CreatePlanningResult = planningWrite {
+        createPlanningNow(device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+    }
+
+    /**
+     * Mène une écriture de planning jusqu'au bout, même si l'appelant est annulé en route (écran
+     * quitté pendant l'enregistrement). Une écriture enchaîne plusieurs appels à l'appareil
+     * (script, extinction, allumage, retrait de l'ancienne réalisation) : interrompue au milieu,
+     * elle laissait un script de coupure orphelin, un programme en double ou un planning sans
+     * extinction. Ce n'est pas une tâche de fond : rien ne dure au-delà de ces quelques appels.
+     */
+    private suspend fun <T> planningWrite(block: suspend () -> T): T = withContext(NonCancellable) { block() }
+
+    private suspend fun createPlanningNow(
+        device: Device,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        days: Set<Int>,
+        date: LocalDate?,
+        cutoffThresholdW: Int?,
+        marginMinutes: Int?,
     ): CreatePlanningResult {
         // Filet de sécurité (lot C3) : l'interface ne propose jamais présence ni coupure pour un variateur.
         if (!planningRequestAllowed(device, cutoffThresholdW, marginMinutes)) return CreatePlanningResult.Error
@@ -1652,15 +1724,49 @@ class DeviceRepository @Inject constructor(
         }
 
         val scriptId = if (cutoffThresholdW != null) {
-            createCutoffScript(
-                ip, device.switchId, cutoffThresholdW, device.name,
-                ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty(),
-                notifyCutoff = device.notifies(NotifyKind.CUTOFF),
-            ) ?: return CreatePlanningResult.Error
+            val planEndBody = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty()
+            when (val script = createCutoffScript(ip, device.switchId, cutoffThresholdW, device.name, planEndBody, device.notifies(NotifyKind.CUTOFF))) {
+                is CutoffScriptOutcome.Ready -> script.id
+                CutoffScriptOutcome.NoRoom -> return CreatePlanningResult.ScriptLimitReached
+                CutoffScriptOutcome.Failed -> return CreatePlanningResult.Error
+            }
         } else {
             null
         }
 
+        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        if (jobs == null) {
+            scriptId?.let { rpcClient.scriptDelete(ip, it) }
+            return CreatePlanningResult.Error
+        }
+        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
+        // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
+        // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
+        appPreferences.clearPlanningDisabledToday(device.id)
+        return CreatePlanningResult.Success
+    }
+
+    /**
+     * Crée les deux programmes d'un planning précis, **l'extinction d'abord**, l'allumage ensuite.
+     * Si l'appareil cesse de répondre entre les deux, il reste au pire une extinction seule, sans
+     * effet sur une prise éteinte — dans l'ordre inverse (celui d'avant le 2026-12-22), il restait
+     * un allumage sans extinction : une prise allumée tous les jours et jamais éteinte.
+     * @return (id de l'allumage, id de l'extinction), ou `null` si rien n'est resté sur l'appareil.
+     */
+    private suspend fun createPlanningJobs(
+        ip: String,
+        device: Device,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        days: Set<Int>,
+        date: LocalDate?,
+        cutoffThresholdW: Int?,
+        scriptId: Int?,
+    ): Pair<Int, Int>? {
+        val startMin = startHour * 60 + startMinute
+        val endMin = endHour * 60 + endMinute
         // Créneau de nuit (fin plus tôt que le début) : l'extinction tombe le lendemain.
         val onTimespec = date?.let { ScheduleCodec.timespecOnce(startHour, startMinute, it) }
             ?: ScheduleCodec.timespec(startHour, startMinute, days)
@@ -1672,14 +1778,6 @@ class DeviceRepository @Inject constructor(
             ScheduleCodec.timespec(endHour, endMinute, offDays)
         }
         val ntfy = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)
-        val onId = rpcClient.scheduleCreate(
-            ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
-            ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
-        ).getOrNull()?.id
-        if (onId == null) {
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
-            return CreatePlanningResult.Error
-        }
         val offId = rpcClient.scheduleCreate(
             ip, offTimespec, channelControlFor(device), device.switchId, on = false,
             // Avec seuil : le script décide lui-même de notifier la fin (planEnd) — pas de ntfy
@@ -1689,18 +1787,33 @@ class DeviceRepository @Inject constructor(
             scriptId = scriptId,
             scriptCode = if (scriptId != null) "planEnd()" else null,
             ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
+        ).getOrNull()?.id ?: return null
+        val onId = rpcClient.scheduleCreate(
+            ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
+            ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
         ).getOrNull()?.id
-        if (offId == null) {
-            // Ne pas laisser un allumage orphelin si l'extinction échoue.
-            rpcClient.scheduleDelete(ip, onId)
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
-            return CreatePlanningResult.Error
+        if (onId == null) {
+            // Pas d'extinction orpheline si on peut encore la retirer ; sinon elle est inoffensive.
+            rpcClient.scheduleDelete(ip, offId)
+            return null
         }
-        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
-        // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
-        // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
-        appPreferences.clearPlanningDisabledToday(device.id)
-        return CreatePlanningResult.Success
+        if (date != null) makeOnceSelfCleaning(ip, onId, offId)
+        return onId to offId
+    }
+
+    /**
+     * Rend un planning Unique auto-nettoyant : son programme d'extinction supprime, après avoir
+     * éteint, ses deux programmes (voir [onceSelfCleaningCalls]). Les appels d'origine sont relus
+     * sur l'appareil plutôt que reconstruits ici : ce qui y est écrit fait foi. Best-effort : si
+     * la lecture ou l'écriture échoue, le planning est créé quand même et le nettoyage d'un Unique
+     * passé à la prochaine lecture ([getPlannings]) reste le filet.
+     */
+    private suspend fun makeOnceSelfCleaning(ip: String, onId: Int, offId: Int) {
+        val off = rpcClient.scheduleList(ip).getOrNull()?.jobs?.firstOrNull { it.id == offId }
+        val updated = off?.let { rpcClient.scheduleSetCalls(ip, offId, onceSelfCleaningCalls(it.calls, onId, offId)) }
+        if (updated !is RpcResult.Success) {
+            logger.warn(DiagnosticLogger.RPC, "Unique @ $ip : auto-suppression non posée (programme n° $offId), nettoyage laissé à l'appli")
+        }
     }
 
     /**
@@ -1811,24 +1924,71 @@ class DeviceRepository @Inject constructor(
         ntfyTitle: String,
         planEndBody: String,
         notifyCutoff: Boolean,
-    ): Int? {
+    ): CutoffScriptOutcome {
         // Pas d'éviction du relais ici, volontairement : ce script reste enable:false en
         // permanence (voir plus bas), il ne consomme donc jamais de slot dans la limite des 3
         // scripts activés — même raison que ChargeScriptGenerator.SUPERVISOR_SCRIPT_NAME, voir
         // upsertChargeSupervisorChannel.
-        val id = rpcClient.scriptCreate(ip, ChargeScriptGenerator.uniquePlanningScriptName()).getOrNull()?.id ?: return null
+        var create = rpcClient.scriptCreate(ip, ChargeScriptGenerator.uniquePlanningScriptName())
+        if (create is RpcResult.RpcError) {
+            // Refus de l'appareil : le plus souvent sa limite de scripts. Les scripts de coupure
+            // qu'aucun programme n'appelle plus sont retirés, puis un seul nouvel essai.
+            if (removeOrphanCutoffScripts(ip) == 0) return CutoffScriptOutcome.NoRoom
+            create = rpcClient.scriptCreate(ip, ChargeScriptGenerator.uniquePlanningScriptName())
+            if (create is RpcResult.RpcError) return CutoffScriptOutcome.NoRoom
+        }
+        val id = create.getOrNull()?.id ?: return CutoffScriptOutcome.Failed
         val code = cutoffScriptCode(id, switchId, thresholdW, ntfyTitle, planEndBody, notifyCutoff)
         rpcClient.scriptPutCode(ip, id, code).errorOrNull()?.let {
             rpcClient.scriptDelete(ip, id)
-            return null
+            return CutoffScriptOutcome.Failed
         }
         // Pas d'auto-démarrage au boot : c'est le planning (Script.Start dans le cron d'allumage)
         // qui l'active, jamais l'appareil de lui-même.
         rpcClient.scriptSetConfig(ip, id, enable = false).errorOrNull()?.let {
             rpcClient.scriptDelete(ip, id)
-            return null
+            return CutoffScriptOutcome.Failed
         }
-        return id
+        return CutoffScriptOutcome.Ready(id)
+    }
+
+    /**
+     * Retire de l'appareil à [ip] les scripts de coupure de planning orphelins (voir
+     * [orphanCutoffScriptIds]). Ne fait rien si l'une des deux lectures échoue : sans la liste
+     * complète des programmes, on ne peut pas savoir qu'un script n'est plus appelé.
+     * @return le nombre de scripts retirés.
+     */
+    private suspend fun removeOrphanCutoffScripts(ip: String): Int {
+        val scripts = rpcClient.scriptList(ip).getOrNull()?.scripts ?: return 0
+        val jobs = rpcClient.scheduleList(ip).getOrNull()?.jobs ?: return 0
+        var removed = 0
+        for (id in orphanCutoffScriptIds(scripts, jobs)) {
+            if (rpcClient.scriptDelete(ip, id).errorOrNull() == null) removed++
+        }
+        if (removed > 0) logger.info(DiagnosticLogger.RPC, "$removed script(s) de coupure orphelin(s) retiré(s) @ $ip")
+        return removed
+    }
+
+    /**
+     * Réécrit en place le script de coupure [scriptId] d'un planning que l'on modifie (nouveau
+     * seuil, nouveaux textes). Jusqu'au 2026-12-22 chaque modification créait un script neuf avant
+     * de supprimer l'ancien : sur un appareil arrivé à sa limite de scripts, la création était
+     * refusée et la modification ne s'enregistrait jamais. Le script n'est jamais en cours ici :
+     * un planning dans son créneau ne se modifie pas.
+     */
+    private suspend fun rewriteCutoffScript(
+        ip: String,
+        scriptId: Int,
+        switchId: Int,
+        thresholdW: Int,
+        ntfyTitle: String,
+        planEndBody: String,
+        notifyCutoff: Boolean,
+    ): CutoffScriptOutcome {
+        rpcClient.scriptStop(ip, scriptId)
+        val code = cutoffScriptCode(scriptId, switchId, thresholdW, ntfyTitle, planEndBody, notifyCutoff)
+        rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return CutoffScriptOutcome.Failed }
+        return CutoffScriptOutcome.Ready(scriptId)
     }
 
     /**
@@ -1850,9 +2010,30 @@ class DeviceRepository @Inject constructor(
         date: LocalDate? = null,
         cutoffThresholdW: Int? = null,
         marginMinutes: Int? = null,
+    ): CreatePlanningResult = planningWrite {
+        updatePlanningNow(device, old, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+    }
+
+    private suspend fun updatePlanningNow(
+        device: Device,
+        old: Planning,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        days: Set<Int>,
+        date: LocalDate?,
+        cutoffThresholdW: Int?,
+        marginMinutes: Int?,
     ): CreatePlanningResult {
         // Filet de sécurité (lot C3) : l'interface ne propose jamais présence ni coupure pour un variateur.
         if (!planningRequestAllowed(device, cutoffThresholdW, marginMinutes)) return CreatePlanningResult.Error
+        // Seuil de l'ancien planning non relu : l'appelant n'a pas pu le recopier, réécrire
+        // supprimerait la coupure sans rien dire (voir Planning.thresholdUnread).
+        if (old.thresholdUnread) {
+            logger.warn(DiagnosticLogger.RPC, "Planning ${old.onJobId} (${device.name}) : seuil de coupure non relu, modification refusée")
+            return CreatePlanningResult.ThresholdUnread
+        }
         if (date != null && !onceEndAt(startHour, startMinute, endHour, endMinute, date).isAfter(LocalDateTime.now())) {
             return CreatePlanningResult.PastOnce
         }
@@ -1899,47 +2080,29 @@ class DeviceRepository @Inject constructor(
             return CreatePlanningResult.Success
         }
 
+        // Script de coupure de l'ancien planning réutilisé quand le nouveau en veut un aussi.
+        val reusedScriptId = old.cutoffScriptId?.takeIf { cutoffThresholdW != null }
         val scriptId = if (cutoffThresholdW != null) {
-            createCutoffScript(
-                ip, device.switchId, cutoffThresholdW, device.name,
-                ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty(),
-                notifyCutoff = device.notifies(NotifyKind.CUTOFF),
-            ) ?: return CreatePlanningResult.Error
+            val planEndBody = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty()
+            val notifyCutoff = device.notifies(NotifyKind.CUTOFF)
+            val script = if (reusedScriptId != null) {
+                rewriteCutoffScript(ip, reusedScriptId, device.switchId, cutoffThresholdW, device.name, planEndBody, notifyCutoff)
+            } else {
+                createCutoffScript(ip, device.switchId, cutoffThresholdW, device.name, planEndBody, notifyCutoff)
+            }
+            when (script) {
+                is CutoffScriptOutcome.Ready -> script.id
+                CutoffScriptOutcome.NoRoom -> return CreatePlanningResult.ScriptLimitReached
+                CutoffScriptOutcome.Failed -> return CreatePlanningResult.Error
+            }
         } else {
             null
         }
 
-        val onTimespec = date?.let { ScheduleCodec.timespecOnce(startHour, startMinute, it) }
-            ?: ScheduleCodec.timespec(startHour, startMinute, days)
-        val offTimespec = if (date != null) {
-            val offDate = if (endMin < startMin) date.plusDays(1) else date
-            ScheduleCodec.timespecOnce(endHour, endMinute, offDate)
-        } else {
-            val offDays = if (endMin < startMin) ScheduleCodec.nextDay(days) else days
-            ScheduleCodec.timespec(endHour, endMinute, offDays)
-        }
-        val ntfy = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)
-        val onId = rpcClient.scheduleCreate(
-            ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
-            ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
-        ).getOrNull()?.id
-        if (onId == null) {
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
-            return CreatePlanningResult.Error
-        }
-        val offId = rpcClient.scheduleCreate(
-            ip, offTimespec, channelControlFor(device), device.switchId, on = false,
-            // Avec seuil : le script décide lui-même de notifier la fin (planEnd) — pas de ntfy
-            // dans le programme, qui préviendrait à 18 h même après une coupure sur seuil
-            // (retour David, 2026-09-28). Sans seuil : inchangé, le programme notifie seul.
-            scriptCallMethod = if (scriptId != null) "Script.Eval" else null,
-            scriptId = scriptId,
-            scriptCode = if (scriptId != null) "planEnd()" else null,
-            ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
-        ).getOrNull()?.id
-        if (offId == null) {
-            rpcClient.scheduleDelete(ip, onId)
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
+        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        if (jobs == null) {
+            // Un script réutilisé appartient encore à l'ancien planning, resté en place : on le garde.
+            if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
             return CreatePlanningResult.Error
         }
         // Nouveaux programmes en place : retirer l'ancienne réalisation.
@@ -1951,7 +2114,7 @@ class DeviceRepository @Inject constructor(
         } else {
             old.onJobId?.let { rpcClient.scheduleDelete(ip, it) }
             old.offJobId?.let { rpcClient.scheduleDelete(ip, it) }
-            old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
+            if (reusedScriptId == null) old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
         }
         applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
         // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
@@ -2002,7 +2165,10 @@ class DeviceRepository @Inject constructor(
      * prise dans la foulée : supprimer l'allumeur sans éteindre laisserait la prise allumée sans
      * extinction prévue.
      */
-    suspend fun deletePlanning(device: Device, planning: Planning): RpcResult<Unit> {
+    suspend fun deletePlanning(device: Device, planning: Planning): RpcResult<Unit> =
+        planningWrite { deletePlanningNow(device, planning) }
+
+    private suspend fun deletePlanningNow(device: Device, planning: Planning): RpcResult<Unit> {
         if (planning.isPresence) {
             val windows = getPresenceWindows(device).getOrNull().orEmpty()
             val result = setPresenceWindows(device, windows.filterNot { it.matchesPlanning(planning) })
@@ -2036,8 +2202,14 @@ class DeviceRepository @Inject constructor(
      * du retrait sur l'appareil — en cas d'échec (appareil injoignable), rien n'est mémorisé et le
      * planning reste tel quel, comme pour une suppression ratée.
      */
-    suspend fun pausePlanning(device: Device, planning: Planning): RpcResult<Unit> {
-        val result = deletePlanning(device, planning)
+    suspend fun pausePlanning(device: Device, planning: Planning): RpcResult<Unit> = planningWrite {
+        // Seuil non relu : le mémo de pause le perdrait, et la reprise recréerait le planning sans
+        // coupure (voir Planning.thresholdUnread). L'écran ne propose pas la pause dans ce cas.
+        if (planning.thresholdUnread) {
+            logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : seuil de coupure non relu, pause refusée")
+            return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
+        }
+        val result = deletePlanningNow(device, planning)
         if (result is RpcResult.Success) {
             pausedPlanningDao.insert(
                 PausedPlanning(
@@ -2053,7 +2225,7 @@ class DeviceRepository @Inject constructor(
                 ),
             )
         }
-        return result
+        result
     }
 
     /**
@@ -2061,17 +2233,17 @@ class DeviceRepository @Inject constructor(
      * normale — un autre planning ou une présence a pu apparaître entre-temps). Le mémo local
      * n'est effacé qu'en cas de succès ; sinon il reste en attente, réessayable.
      */
-    suspend fun resumePlanning(device: Device, paused: PausedPlanning): CreatePlanningResult {
+    suspend fun resumePlanning(device: Device, paused: PausedPlanning): CreatePlanningResult = planningWrite {
         val days = paused.days.split(",").filter { it.isNotBlank() }.map { it.toInt() }.toSet()
         val date = paused.date?.let { LocalDate.parse(it) }
-        val result = createPlanning(
+        val result = createPlanningNow(
             device, paused.startHour, paused.startMinute, paused.endHour, paused.endMinute,
             days, date, paused.cutoffThresholdW, paused.marginMinutes,
         )
         if (result is CreatePlanningResult.Success) {
             pausedPlanningDao.delete(paused)
         }
-        return result
+        result
     }
 
     /** Oublie définitivement un planning en pause, sans le recréer sur l'appareil. */
@@ -2151,6 +2323,10 @@ class DeviceRepository @Inject constructor(
     suspend fun upgradeCutoffScriptsIfDue() {
         val stamp = "${LocalDate.now()}#${ChargeScriptGenerator.NOTIF_VERSION}.${ButtonTimerScriptGenerator.NOTIF_VERSION}"
         if (appPreferences.lastCutoffUpgradeStamp == stamp) return
+        // Ne porte que sur les notifications envoyées par la prise : sans ntfy réglé ici, la
+        // réécriture les retirerait (voir ntfyNeverSetHere). Journée non marquée : refait dès que
+        // ntfy sera réglé.
+        if (ntfyNeverSetHere()) return
         var complete = true
         val devices = getDevicesOnce().filter { it.supportsSwitch && !it.ipAddress.startsWith(DEMO_IP_PREFIX) }
         for (device in devices) {
@@ -2866,6 +3042,14 @@ class DeviceRepository @Inject constructor(
             appPreferences.setNotifyResyncPending(device.id, false)
             return@withLock false
         }
+        // ntfy jamais réglé ici : rien à écrire sur l'appareil, et surtout ne pas effacer les
+        // notifications qu'une autre installation y a posées. Le masque est en base ; il sera
+        // appliqué par la resynchronisation générale au premier vrai réglage de ntfy.
+        if (ntfyNeverSetHere()) {
+            appPreferences.setNotifyResyncPending(fresh.id, false)
+            logger.info(DiagnosticLogger.RPC, "Notifications ${fresh.id} : ntfy jamais réglé ici, appareil laissé tel quel")
+            return@withLock true
+        }
         val reason = when (resyncNtfyOutcome(fresh)) {
             NtfyResyncOutcome.DONE -> null
             NtfyResyncOutcome.UNREACHABLE -> "injoignable"
@@ -2893,6 +3077,14 @@ class DeviceRepository @Inject constructor(
      */
     private suspend fun resyncNtfyForDevice(device: Device): Boolean = ntfyResyncLocks.withLock(device.id) {
         val fresh = deviceDao.getById(device.id) ?: return@withLock true
+        // Installation neuve ou importée, ntfy jamais réglé : appareil laissé tel quel (voir
+        // ntfyNeverSetHere), compté à jour pour cette génération.
+        if (ntfyNeverSetHere()) {
+            if (!fresh.ipAddress.startsWith(DEMO_IP_PREFIX)) {
+                logger.info(DiagnosticLogger.RPC, "ntfy @ ${fresh.ipAddress} : jamais réglé ici, appareil laissé tel quel")
+            }
+            return@withLock true
+        }
         val outcome = resyncNtfyOutcome(fresh)
         if (outcome == NtfyResyncOutcome.DONE) appPreferences.setNotifyResyncPending(fresh.id, false)
         outcome.countsAsSynced()
@@ -2946,7 +3138,7 @@ class DeviceRepository @Inject constructor(
         if (inSlot.isNotEmpty()) {
             appPreferences.setNotifyResyncPending(device.id, true)
             val ids = inSlot.joinToString { (it.onJobId ?: it.cutoffScriptId).toString() }
-            logger.info(DiagnosticLogger.RPC, "Notifications ${device.id} : planning $ids en cours, réécrit au prochain lancement")
+            logger.info(DiagnosticLogger.RPC, "Notifications ${device.id} : planning $ids en cours ou au seuil non relu, réécrit au prochain lancement")
         }
         return when {
             !reachable -> NtfyResyncOutcome.UNREACHABLE
@@ -3035,12 +3227,32 @@ class DeviceRepository @Inject constructor(
         if (device.id in resyncSmokeRelayInternal()) appPreferences.markSmokeRelaySynced(device.id)
     }
 
-    /** @return les détecteurs réellement joints (webhooks reposés ou confirmés sans changement) — pas ceux restés injoignables. */
-    private suspend fun resyncSmokeRelayInternal(): Set<Long> {
+    /**
+     * Une seule resynchronisation du relais à la fois. Plusieurs déclencheurs la lancent chacun de
+     * leur côté (réglage ntfy, ajout d'un détecteur, appareil devenu protégé, rattrapage du
+     * Tableau) : menées de front, deux passes liraient la même liste de webhooks et en créeraient
+     * chacune — un webhook en double, donc une notification en double à la prochaine alarme. En
+     * file, chaque passe relit l'état laissé par la précédente et ne trouve plus rien à écrire.
+     */
+    private val smokeResyncLock = Mutex()
+
+    /** @return les détecteurs dont les webhooks sont, au retour, exactement ceux voulus — pas ceux restés injoignables ou à refaire. */
+    private suspend fun resyncSmokeRelayInternal(): Set<Long> = smokeResyncLock.withLock { resyncSmokeRelayLocked() }
+
+    private suspend fun resyncSmokeRelayLocked(): Set<Long> {
         // Jamais de relais à déployer sur des appareils démo, ni de détecteur démo à rebrancher.
         val all = getDevicesOnce().filterNot { it.ipAddress.startsWith(DEMO_IP_PREFIX) }
         val detectors = all.filter { it.type == DeviceType.SMOKE_DETECTOR }
         if (detectors.isEmpty()) return emptySet()
+        // ntfy jamais réglé ici (voir ntfyNeverSetHere) : cette installation n'a aucun sujet à
+        // relayer. Elle ne pose donc aucun relais, ne réécrit pas ceux qu'une autre installation
+        // a posés et ne touche pas aux webhooks des détecteurs — sinon un relais tout neuf, sans
+        // sujet, pourrait remplacer dans leurs webhooks celui qui relaie vraiment les alarmes.
+        // Détecteurs comptés à jour pour cette génération : tout sera refait au premier réglage.
+        if (ntfyNeverSetHere()) {
+            logger.info(DiagnosticLogger.RPC, "Relais fumée : ntfy jamais réglé ici, relais et webhooks laissés tels quels")
+            return detectors.map { it.id }.toSet()
+        }
 
         val topic = if (appPreferences.ntfyEnabled.value) appPreferences.ntfyTopic.value else null
         val bodies = SmokeRelayScriptGenerator.Bodies(
@@ -3060,10 +3272,16 @@ class DeviceRepository @Inject constructor(
         if (excluded > 0) logger.info(DiagnosticLogger.RPC, "Relais : $excluded candidat(s) protégé(s) exclu(s)")
 
         val relayTargets = mutableListOf<Pair<String, Int>>()
+        val deployed = mutableListOf<RelayDeploy>()
         for (device in candidates) {
             if (relayTargets.size >= MAX_RELAY_TARGETS) break
-            deploySmokeRelay(device, topic, names, bodies)?.let { relayTargets += it }
+            val outcome = deploySmokeRelay(device, topic, names, bodies)
+            deployed += outcome
+            if (outcome is RelayDeploy.Ready) relayTargets += outcome.ip to outcome.scriptId
         }
+        // Aucun relais prêt mais un candidat n'a simplement pas répondu : la liste vide ne prouve
+        // rien, les webhooks en place sur les détecteurs ne sont pas retirés (voir keepWebhooksUntouched).
+        val keepIfNone = keepWebhooksUntouched(deployed)
         // Bandeau de couverture zéro (Lot 4c) : dernier résultat connu, pas recalculé à l'ouverture
         // de l'app — seulement à chaque resynchronisation réelle comme celle-ci.
         //
@@ -3084,56 +3302,81 @@ class DeviceRepository @Inject constructor(
 
         val reached = mutableSetOf<Long>()
         for (detector in detectors) {
-            if (pushSmokeWebhooks(detector, relayTargets)) reached += detector.id
+            if (pushSmokeWebhooks(detector, relayTargets, keepIfNone)) reached += detector.id
         }
         return reached
     }
 
     /**
-     * Déploie ou met à jour `hestia_smoke_relay` sur [device] si possible : mise à jour ciblée par
-     * `Script.Eval` si déjà vivant (mémoire des autres détecteurs déjà relayés inchangée), premier
-     * déploiement sinon — mais **jamais** si l'appareil est déjà saturé (3 scripts actifs, cf.
+     * Déploie ou réécrit `hestia_smoke_relay` sur [device] si possible (code complet à chaque
+     * fois, sujet, noms et textes compris) — mais **jamais** si l'appareil est déjà saturé (3 scripts actifs, cf.
      * [MAX_ENABLED_SCRIPTS_PER_DEVICE]) sans que ce script y soit déjà : toujours évictable par un vrai
      * réglage métier, jamais l'inverse.
-     * @return (ip, id du script) si prêt à recevoir des appels, sinon `null` (injoignable ou saturé).
+     * @return [RelayDeploy.Ready] si prêt à recevoir des appels, [RelayDeploy.NoRoom] si saturé,
+     * [RelayDeploy.Failed] si injoignable ou si une écriture a échoué (à retenter).
      */
     private suspend fun deploySmokeRelay(
         device: Device,
         topic: String?,
         names: List<SmokeRelayScriptGenerator.DeviceName>,
         bodies: SmokeRelayScriptGenerator.Bodies,
-    ): Pair<String, Int>? {
+    ): RelayDeploy {
         val (ip, listResult) = withIp(device) { i -> rpcClient.scriptList(i) }
-        val scripts = listResult.getOrNull()?.scripts ?: return null
+        val scripts = listResult.getOrNull()?.scripts ?: return RelayDeploy.Failed
         val existing = scripts.firstOrNull { it.name == SmokeRelayScriptGenerator.SCRIPT_NAME }
-        if (existing == null && scripts.count { it.enable } >= MAX_ENABLED_SCRIPTS_PER_DEVICE) return null
+        if (existing == null && scripts.count { it.enable } >= MAX_ENABLED_SCRIPTS_PER_DEVICE) return RelayDeploy.NoRoom
 
         val scriptId = existing?.id ?: run {
             val create = rpcClient.scriptCreate(ip, SmokeRelayScriptGenerator.SCRIPT_NAME)
-            create.getOrNull()?.id ?: return null
+            // Refus net de l'appareil (plus de place pour un script) : rien à retenter. Sans
+            // réponse exploitable, c'est un aléa.
+            create.getOrNull()?.id ?: return if (create is RpcResult.RpcError) RelayDeploy.NoRoom else RelayDeploy.Failed
         }
 
-        if (existing == null || !existing.running) {
-            val code = SmokeRelayScriptGenerator.generate(topic, names, bodies)
-            rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return null }
-            rpcClient.scriptSetConfig(ip, scriptId, enable = true)
-            rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return null }
-        } else {
-            rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetTopic(topic))
-            rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetBodies(bodies))
-            for (n in names) rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalUpsertName(n.mac, n.name))
+        // Le code enregistré est toujours réécrit en entier, jamais seulement corrigé en mémoire
+        // par Script.Eval comme jusqu'au 2026-12-22 : le sujet, les noms et les textes changés par
+        // Eval ne survivaient pas à un redémarrage de la prise (coupure de courant), qui repartait
+        // sur le code du premier déploiement — ancien sujet, ou aucun sujet et plus aucune alarme
+        // relayée. Le relais ne retient rien d'un appel à l'autre : l'arrêter une seconde ne perd
+        // rien.
+        val code = SmokeRelayScriptGenerator.generate(topic, names, bodies)
+        if (existing?.running == true) rpcClient.scriptStop(ip, scriptId)
+        val written = rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull() == null
+        if (!written && existing == null) return RelayDeploy.Failed
+        rpcClient.scriptSetConfig(ip, scriptId, enable = true)
+        // Écriture ratée sur un relais déjà en place : il est relancé sur son ancien code, qui
+        // vaut mieux que plus de relais du tout, et le passage est compté à refaire.
+        val started = rpcClient.scriptStart(ip, scriptId).errorOrNull() == null
+        if (!written) {
+            logger.warn(DiagnosticLogger.RPC, "Relais fumée @ $ip : code non réécrit, ancien relais ${if (started) "relancé" else "resté arrêté"} — à refaire")
+            return RelayDeploy.Failed
         }
-        return ip to scriptId
+        if (!started) return RelayDeploy.Failed
+        return RelayDeploy.Ready(ip, scriptId)
     }
 
     /**
-     * Repose les 3 webhooks natifs (un par événement) sur [detector], visant [relayTargets] —
-     * repart de zéro à chaque resynchronisation (supprime d'abord tout webhook déjà posé par
-     * Hestia, reconnu par son nom). Ne fait rien si le détecteur est injoignable ou sans MAC en
-     * cache ([Device.cloudId], voir [getLocalSensorStatus]) : réessaiera à son prochain réveil.
+     * Met les 3 webhooks natifs (un par événement) de [detector] en accord avec [relayTargets].
+     * Ne fait rien si le détecteur est injoignable ou sans MAC en cache ([Device.cloudId], voir
+     * [getLocalSensorStatus]) : réessaiera à son prochain réveil.
+     *
+     * Jusqu'au 2026-12-22, les anciens webhooks étaient supprimés puis les nouveaux créés sans
+     * lire la réponse, et le détecteur compté « joint » quoi qu'il arrive. Un détecteur sur pile
+     * ne reste éveillé que quelques secondes : rendormi entre les deux, il se retrouvait sans
+     * aucun webhook, marqué à jour, et une alarme n'était plus relayée vers ntfy sans aucun
+     * signal. Désormais rien n'est retiré avant que son remplaçant soit en place
+     * ([planWebhookSync]), et tout échec laisse le détecteur « à refaire ».
+     *
+     * [keepIfNone] : aucun relais n'est prêt à cet instant, mais un candidat n'a simplement pas
+     * répondu — les webhooks en place ne sont alors pas retirés sur la foi de cette liste vide.
+     *
+     * @return vrai seulement si les webhooks du détecteur sont, au retour, exactement ceux voulus.
      */
-    /** @return vrai si [detector] a pu être joint (webhooks reposés, ou rien à faire) — faux s'il était injoignable. */
-    private suspend fun pushSmokeWebhooks(detector: Device, relayTargets: List<Pair<String, Int>>): Boolean {
+    private suspend fun pushSmokeWebhooks(
+        detector: Device,
+        relayTargets: List<Pair<String, Int>>,
+        keepIfNone: Boolean,
+    ): Boolean {
         val mac = detector.cloudId?.uppercase() ?: return false
         val (ip, listResult) = withIp(detector) { i -> rpcClient.webhookList(i) }
         val existing = listResult.getOrNull()?.hooks ?: return false
@@ -3141,18 +3384,37 @@ class DeviceRepository @Inject constructor(
         val cutoffTargets = existing.firstOrNull { it.name == SMOKE_CUTOFF_WEBHOOK_NAME }
             ?.urls.orEmpty().mapNotNull(::parseCutoffTargetUrl)
         updateReviewMark(detector, SmokeCutoffState.Configured(cutoffTargets))
-        for (hook in existing.filter { it.name == SMOKE_WEBHOOK_NAME }) {
-            rpcClient.webhookDelete(ip, hook.id)
+        if (relayTargets.isEmpty() && keepIfNone) {
+            logger.warn(DiagnosticLogger.RPC, "Détecteur $ip : aucun relais joignable à l'instant, webhooks laissés en place — à refaire")
+            return false
         }
-        if (relayTargets.isEmpty()) return true
-
-        for (event in SMOKE_WEBHOOK_EVENTS) {
-            val urls = relayTargets.map { (relayIp, scriptId) ->
-                relayHookUrl(relayIp, scriptId, event, mac)
-            }
-            rpcClient.webhookCreate(ip, cid = 0, event = event, name = SMOKE_WEBHOOK_NAME, urls = urls)
+        val plan = planWebhookSync(existing, SMOKE_WEBHOOK_NAME, SMOKE_WEBHOOK_EVENTS) { event ->
+            relayTargets.map { (relayIp, scriptId) -> relayHookUrl(relayIp, scriptId, event, mac) }
+        }
+        if (applyWebhookPlan(ip, SMOKE_WEBHOOK_NAME, plan) !is RpcResult.Success) {
+            logger.warn(DiagnosticLogger.RPC, "Détecteur $ip : webhooks du relais non posés en entier (rendormi ?) — à refaire au prochain réveil")
+            return false
         }
         return true
+    }
+
+    /**
+     * Mène [plan] sur le détecteur à [ip], dans l'ordre du contrat : toutes les créations, chacune
+     * vérifiée, puis seulement les suppressions, chacune vérifiée. S'arrête à la première erreur
+     * et la renvoie : l'appelant ne marque alors rien comme fait, et les anciens webhooks restent
+     * en service.
+     */
+    private suspend fun applyWebhookPlan(ip: String, name: String, plan: WebhookSyncPlan): RpcResult<Unit> {
+        if (plan.isNoOp) return RpcResult.Success(Unit)
+        for (hook in plan.create) {
+            rpcClient.webhookCreate(ip, cid = 0, event = hook.event, name = name, urls = hook.urls)
+                .errorOrNull()?.let { return it }
+        }
+        for (id in plan.deleteIds) {
+            rpcClient.webhookDelete(ip, id).errorOrNull()?.let { return it }
+        }
+        logger.info(DiagnosticLogger.RPC, "Webhooks $name sur $ip : ${plan.create.size} créé(s), ${plan.deleteIds.size} retiré(s)")
+        return RpcResult.Success(Unit)
     }
 
     // --- Coupure de prise en cas d'alarme (Lot 5, voir SMOKE-DETECTOR.md) ---
@@ -3216,9 +3478,9 @@ class DeviceRepository @Inject constructor(
     }
 
     /**
-     * Remplace la configuration de coupure sur [detector] par exactement [targets] — repart de
-     * zéro (supprime tout webhook `hestia_smoke_cutoff` existant, en recrée un par événement
-     * câblé si [targets] n'est pas vide). Le webhook natif appelle directement `Switch.Set` sur
+     * Remplace la configuration de coupure sur [detector] par exactement [targets] : le nouveau
+     * webhook est créé **avant** de retirer l'ancien (voir [planWebhookSync]), rien n'est écrit si
+     * la liste est déjà la bonne. Le webhook natif appelle directement `Switch.Set` sur
      * chaque prise visée, en GET (comme l'exemple officiel Shelly) — **autonome, sans app ni
      * script**, contrairement au relais ntfy du Lot 4 qui n'avait pas cette option.
      */
@@ -3230,21 +3492,15 @@ class DeviceRepository @Inject constructor(
         }
         val (ip, listResult) = withIp(detector) { i -> rpcClient.webhookList(i) }
         listResult.errorOrNull()?.let { return it }
-        // Erreur de suppression jamais vérifiée jusqu'ici (trouvé en revue de code avant
-        // publication, 2026-09-03) : si le détecteur se rendort entre la liste et la suppression,
-        // l'ancien webhook (avec l'ancienne liste de prises, dont celles qu'on vient de décocher)
-        // restait actif en plus du nouveau créé juste après — une prise décochée continuait d'être
-        // coupée à la prochaine alarme, sans que rien ne le signale.
-        for (hook in listResult.getOrNull()?.hooks.orEmpty().filter { it.name == SMOKE_CUTOFF_WEBHOOK_NAME }) {
-            rpcClient.webhookDelete(ip, hook.id).errorOrNull()?.let { return it }
-        }
-        if (targets.isEmpty()) return RpcResult.Success(dropped.size)
-
+        val existing = listResult.getOrNull()?.hooks.orEmpty()
+        // Création avant suppression (2026-12-22) : jusque-là l'ancien webhook était retiré
+        // d'abord — si le détecteur se rendormait juste après, il n'y avait plus de coupure du
+        // tout à la prochaine alarme. Les deux écritures restent vérifiées (2026-09-03) : une
+        // prise décochée ne peut pas rester coupée « en douce », l'erreur remonte à l'écran et la
+        // demande est à refaire.
         val urls = targets.map(::cutoffTargetUrl)
-        for (event in SMOKE_CUTOFF_EVENTS) {
-            rpcClient.webhookCreate(ip, cid = 0, event = event, name = SMOKE_CUTOFF_WEBHOOK_NAME, urls = urls)
-                .errorOrNull()?.let { return it }
-        }
+        val plan = planWebhookSync(existing, SMOKE_CUTOFF_WEBHOOK_NAME, SMOKE_CUTOFF_EVENTS) { urls }
+        applyWebhookPlan(ip, SMOKE_CUTOFF_WEBHOOK_NAME, plan).errorOrNull()?.let { return it }
         return RpcResult.Success(dropped.size)
     }
 

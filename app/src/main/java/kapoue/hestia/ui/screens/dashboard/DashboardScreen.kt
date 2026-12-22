@@ -60,6 +60,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kapoue.hestia.R
+import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.core.util.formatTimeRange
 import kapoue.hestia.data.local.entity.Device
 import kapoue.hestia.data.repository.accessIssueFor
@@ -87,6 +88,7 @@ fun DashboardScreen(
     val permissionUsable by viewModel.permissionUsable.collectAsStateWithLifecycle()
     val accessIssues by viewModel.accessIssues.collectAsStateWithLifecycle()
     val smokeCutoffToReview by viewModel.smokeCutoffToReview.collectAsStateWithLifecycle()
+    val timerStartIssue by viewModel.timerStartIssue.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -323,6 +325,10 @@ fun DashboardScreen(
         }
     }
 
+    timerStartIssue?.let { issue ->
+        TimerStartIssueDialog(issue, onDismiss = viewModel::consumeTimerStartIssue)
+    }
+
     pendingToggle?.let { pending ->
         PresenceToggleDialog(
             presence = pending.presence,
@@ -487,6 +493,29 @@ private fun PermissionBanner() {
  * couper pour aujourd'hui, ou renoncer — jamais de bascule après coup, et jamais de « basculer
  * quand même » (son effet ne durerait que jusqu'à la prochaine action du script).
  */
+/**
+ * Allumage qui ne s'est pas passé comme demandé : rien n'a démarré, ou la coupure sur seuil n'a
+ * pas pu être installée. Un dialogue plutôt qu'un message fugitif — une prise restée allumée sans
+ * coupure automatique ne doit pas pouvoir passer inaperçue.
+ */
+@Composable
+private fun TimerStartIssueDialog(issue: TimerStartResult, onDismiss: () -> Unit) {
+    val message = when (issue) {
+        TimerStartResult.Started -> return
+        TimerStartResult.NotStarted -> R.string.timer_start_not_started
+        TimerStartResult.CutoffMissingSwitchedOff -> R.string.timer_start_cutoff_switched_off
+        TimerStartResult.CutoffMissingStillOn -> R.string.timer_start_cutoff_still_on
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.timer_start_issue_title)) },
+        text = { Text(stringResource(message)) },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_ok)) }
+        },
+    )
+}
+
 @Composable
 private fun PresenceToggleDialog(
     presence: PresenceInfo,

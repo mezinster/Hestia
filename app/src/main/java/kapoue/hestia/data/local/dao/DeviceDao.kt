@@ -65,6 +65,16 @@ interface DeviceDao {
     @Query("DELETE FROM devices")
     suspend fun deleteAll()
 
+    /**
+     * Remplace toute la liste par [devices] en une seule transaction (import d'une sauvegarde) :
+     * si une insertion échoue, rien n'est supprimé — jamais de liste à moitié remplacée.
+     */
+    @Transaction
+    suspend fun replaceAll(devices: List<Device>) {
+        deleteAll()
+        devices.forEach { insert(it) }
+    }
+
     // Mode démo (captures d'écran, build debug) : appareils fictifs en plage documentaire.
     @Query("SELECT COUNT(*) FROM devices WHERE ipAddress LIKE '203.0.113.%'")
     suspend fun countDemoDevices(): Int

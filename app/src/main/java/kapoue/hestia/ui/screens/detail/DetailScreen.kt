@@ -136,7 +136,7 @@ fun DetailScreen(
     // injoignable au moment du clic, sans ce message on penserait à un bug (retour David, 2026-09-03).
     LaunchedEffect(cutoffMessage) {
         cutoffMessage?.let {
-            Toast.makeText(context, context.getString(it.res), Toast.LENGTH_LONG).show()
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
             viewModel.consumeCutoffMessage()
         }
     }
@@ -840,11 +840,13 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
     val colors = MaterialTheme.stateColors
     val activeColor = if (planning.isPresence) colors.presenceText else colors.plannedText
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        // Un tap sur les horaires ouvre l'édition (sauf si le planning est en cours).
+        // Un tap sur les horaires ouvre l'édition (sauf si le planning est en cours). Seuil de
+        // coupure non relu : ni édition ni pause, toutes deux le recopieraient vide et la coupure
+        // disparaîtrait (voir Planning.thresholdUnread) ; la suppression reste possible.
         Column(
             modifier = Modifier
                 .weight(1f)
-                .clickable(onClick = onEdit),
+                .clickable(enabled = !planning.thresholdUnread, onClick = onEdit),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -883,8 +885,15 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            if (planning.thresholdUnread) {
+                Text(
+                    text = stringResource(R.string.planning_row_threshold_unread),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
-        IconButton(onClick = onPause) {
+        IconButton(onClick = onPause, enabled = !planning.thresholdUnread) {
             Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.planning_pause))
         }
         IconButton(onClick = onDelete) {
@@ -1012,6 +1021,8 @@ private fun createPlanningResultMessage(result: CreatePlanningResult): String? =
     )
     CreatePlanningResult.PastOnce -> stringResource(R.string.planning_error_past)
     CreatePlanningResult.LimitReached -> stringResource(R.string.planning_limit_reached)
+    CreatePlanningResult.ScriptLimitReached -> stringResource(R.string.planning_script_limit_reached)
+    CreatePlanningResult.ThresholdUnread -> stringResource(R.string.planning_error_threshold_unread)
     CreatePlanningResult.Error -> stringResource(R.string.planning_error_generic)
     CreatePlanningResult.Success -> null
 }

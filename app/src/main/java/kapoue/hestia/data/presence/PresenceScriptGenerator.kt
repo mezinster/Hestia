@@ -71,10 +71,51 @@ object PresenceScriptGenerator {
 
     /**
      * Littéral JS d'un état de suivi vierge, partagé entre [generateSupervisor] et
-     * [evalUpsertChannel]. `stoodDownDay` : jour (`Math.floor(unixtime/86400)`) où ce canal doit
-     * rester passif toute la journée malgré ses plages — voir [evalStopToday].
+     * [evalUpsertChannel]. `stoodDownUntil` : instant (secondes Unix) jusqu'auquel ce canal reste
+     * passif malgré ses plages — voir [evalStopToday]. `day` : jour **local** des horaires tirés au
+     * sort (voir [LOCAL_DAY_JS]).
      */
-    private const val FRESH_STATE = "{ day: null, on: [], off: [], stoodDownDay: null }"
+    private const val FRESH_STATE = "{ day: null, on: [], off: [], stoodDownUntil: null }"
+
+    /**
+     * Expression JS du jour **local** de `d` (une `Date`), sous la forme AAAAMMJJ. Jusqu'au
+     * 2026-12-22 le jour était `Math.floor(unixtime / 86400)`, un jour **UTC** : il changeait en
+     * pleine nuit (1 h en France l'hiver, 4 h à UTC+4…) alors que les heures des plages sont
+     * locales. Les horaires tirés au sort étaient donc retirés au milieu d'une plage de nuit, et
+     * une coupure « pour aujourd'hui » prenait fin à cette heure-là. `Date` donne bien l'heure
+     * locale de l'appareil : le script s'en sert déjà pour `getHours()` et `getDay()`.
+     */
+    const val LOCAL_DAY_JS = "(d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate())"
+
+    /**
+     * Expression JS, autonome (elle n'appelle aucune fonction du script, pour marcher aussi par
+     * `Script.Eval` sur un script déployé par une version plus ancienne) : instant Unix jusqu'auquel
+     * une coupure « pour aujourd'hui » tient. C'est le minuit local qui vient, **ou plus tard si
+     * une plage du jour passe minuit** : la fin réelle de cette plage, le lendemain. Coupée à 21 h,
+     * une présence 22:00 → 01:30 ne doit pas reprendre à minuit pour une heure et demie.
+     *
+     * [windowsExpr] : plages `[début, fin, marge, [jours]]` en minutes ; [offExpr] : fins tirées au
+     * sort pour la journée, ou `null` (fin nominale). Attend une variable `sys` (état `sys` de
+     * l'appareil, `unixtime` renseigné) dans la portée. Même forme que l'expression d'upstream
+     * 3.0.0, vérifiée par son auteur sur une vraie prise : ce code tourne sur l'appareil et ne
+     * peut pas être essayé ici.
+     */
+    fun standDownEndJs(windowsExpr: String, offExpr: String): String = """
+        (function (ws, offs, u) {
+          let d = new Date(u * 1000);
+          let midnight = u - (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds());
+          let until = midnight + 86400;
+          let today = d.getDay();
+          for (let j = 0; j < ws.length; j++) {
+            let w = ws[j];
+            if (w[0] <= w[1] || w[3].indexOf(today) < 0) continue;
+            let off = (offs && offs[j] !== undefined && offs[j] !== null) ? offs[j] : w[1];
+            let end = midnight + 86400 + off * 60;
+            if (end > until) until = end;
+          }
+          return until;
+        })($windowsExpr, $offExpr, sys.unixtime)
+    """.trimIndent().replace("\n", " ")
 
     /**
      * Premier déploiement du script partagé (aucun script existant, ou existant mais arrêté) —
@@ -136,17 +177,17 @@ object PresenceScriptGenerator {
           let now = d.getHours() * 60 + d.getMinutes();
           let today = d.getDay();
           let yesterday = (today + 6) % 7;
-          let day = Math.floor(sys.unixtime / 86400);
+          let day = $LOCAL_DAY_JS;
           for (let i = 0; i < CFG.length; i++) {
             let cfg = CFG[i];
             let s = STATE[i];
             if (s.day !== day) planDay(s, cfg.windows, day);
             // Coupé « pour aujourd'hui » (voir evalStopToday) : totalement passif sur ce canal
-            // jusqu'à demain, ni allumage ni extinction — sans ce garde, le prochain passage
+            // jusqu'à l'instant noté, ni allumage ni extinction — sans ce garde, le prochain passage
             // continuait d'éteindre le canal dès qu'il repassait à ON par un autre moyen (bug
             // trouvé en direct le 2026-08-24 : un minuteur bouton débloqué par la coupure du jour
             // s'allumait, puis se faisait immédiatement recouper par ce tick).
-            if (s.stoodDownDay === day) continue;
+            if (s.stoodDownUntil && sys.unixtime < s.stoodDownUntil) continue;
             let st = Shelly.getComponentStatus("switch", cfg.switchId);
             if (!st) continue;
             let inWin = false;
@@ -208,15 +249,19 @@ object PresenceScriptGenerator {
      * 2026-08-22 : l'arrêt complet ([evalRemoveChannel]) retirait le canal pour tous les jours
      * programmés, trop radical pour « je rentre chez moi, j'éteins pour aujourd'hui ».
      *
-     * Marque `STATE[i].stoodDownDay` au jour courant : le tick de [generateSupervisor] devient
-     * alors totalement passif sur ce canal jusqu'à demain (ni allumage, ni extinction), plutôt que
+     * Note dans `STATE[i].stoodDownUntil` la fin de la coupure ([standDownEndJs]) : le tick de
+     * [generateSupervisor] devient alors totalement passif sur ce canal jusque-là (ni allumage, ni
+     * extinction), plutôt que
      * de simplement raccourcir la fenêtre en cours comme avant le 2026-08-24. Nécessaire depuis le
      * couplage bouton/présence (voir `ButtonTimerScriptGenerator.evalSetBlockedOffToday`) : un
      * minuteur bouton débloqué par cette coupure peut désormais rallumer le canal plus tard dans
      * la journée — sans passivité totale, ce tick l'aurait aussitôt recoupé (fenêtre déjà
      * considérée terminée), avant même que le minuteur bouton n'ait eu la moindre chance de tenir
-     * sa durée. `planDay` (voir [generateSupervisor]) efface `stoodDownDay` en repartant sur un
-     * jour vierge dès le lendemain — rien à nettoyer explicitement.
+     * sa durée. Passé cet instant la coupure n'a plus d'effet — rien à nettoyer explicitement.
+     *
+     * `stoodDownDay` (jour UTC, seul repère compris par un script déployé avant le 2026-12-22) est
+     * encore écrit : l'appelant réécrit le script juste après, mais si cette réécriture échoue,
+     * l'ancien script garde ainsi son comportement d'avant plutôt que d'ignorer la coupure.
      */
     fun evalStopToday(switchId: Int): String = """
         (function () {
@@ -224,8 +269,8 @@ object PresenceScriptGenerator {
             if (CFG[i].switchId !== $switchId) continue;
             let sys = Shelly.getComponentStatus("sys");
             if (!sys || !sys.unixtime) return "false";
-            let day = Math.floor(sys.unixtime / 86400);
-            STATE[i].stoodDownDay = day;
+            STATE[i].stoodDownUntil = ${standDownEndJs("CFG[i].windows", "STATE[i].off")};
+            STATE[i].stoodDownDay = Math.floor(sys.unixtime / 86400);
             Shelly.call("Switch.Set", { id: $switchId, on: false });
             return "true";
           }

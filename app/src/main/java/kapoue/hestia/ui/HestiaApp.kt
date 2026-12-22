@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -93,14 +94,17 @@ fun HestiaApp() {
     // IllegalStateException sinon). LocaleContextWrapper ci-dessous ne redéfinit que les
     // ressources, en gardant l'Activity comme baseContext.
     val baseContext = LocalContext.current
-    val displayContext = remember(baseContext, demoModeActive) {
+    // Langue de l'Activity lue par LocalConfiguration (et non dans les ressources du Context) :
+    // un changement de configuration recompose alors bien ce bloc.
+    val activityLocale = LocalConfiguration.current.locales[0]
+    val displayContext = remember(baseContext, demoModeActive, activityLocale) {
         // Les ressources seules ne suffisent pas : les heures (DateTimeFormatter) et le « il y a
         // 3 min » (DateUtils) lisent la locale par défaut du processus, pas celle de ce Context —
         // d'où des captures en anglais avec « Il y a 0 minute » ou des heures 24 h/12 h mélangées
         // (retour David, 2026-10-03). On l'aligne donc aussi, et on la remet à la langue de
         // l'Activity dès qu'on quitte la démo. Fait ici plutôt que dans un effet : un effet
         // s'exécuterait après la composition, une fois les textes déjà formatés.
-        Locale.setDefault(if (demoModeActive) Locale.ENGLISH else baseContext.resources.configuration.locales[0])
+        Locale.setDefault(if (demoModeActive) Locale.ENGLISH else activityLocale)
         if (demoModeActive) LocaleContextWrapper(baseContext, Locale.ENGLISH) else baseContext
     }
 
