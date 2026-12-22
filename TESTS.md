@@ -444,3 +444,56 @@ scripts et volets se relisent via `Schedule.List` ou l'interface web de l'appare
 - [ ] Mise à jour depuis une base v21 : appareils conservés, `notifyMask` à 63 partout (vérification manuelle, pas de banc de migration Room automatisé).
 - [ ] Scripts de coupure en version de notification **2** déjà présents sur un appareil : réécrits en version **3** par la mise à niveau quotidienne, sans toucher à un planning en cours : journal « Planning … : script de coupure mis à niveau (v2→v3) » pour un planning à seuil, « Minuteur bouton @ <ip> : texte de coupure périmé, réalignement » pour un minuteur bouton.
 - [ ] Journal de diagnostic : « Notifications <id> : masque <n> » à chaque changement, plus les lignes de report / rattrapage ci-dessus ; aucun secret.
+
+## Fiabilité — lot 1 (fork, 2026-12-22)
+
+Corrections reprises de la relecture d'upstream 3.0.0, réécrites pour le fork. Vérifiées ici par les
+tests unitaires seulement (`SmokeWebhookSyncTest`, `NtfySetupTest`, `BackupValidationTest`,
+`PlanningWritesTest`, `StandDownScriptTest`) : les points ci-dessous demandent un **vrai appareil**
+(ou `tools/fake_shelly_https.py` quand c'est indiqué).
+
+**Détecteur de fumée**
+
+- [ ] Changer le sujet ntfy, réveiller le détecteur : journal « Webhooks hestia_smoke sur … : n créé(s), n retiré(s) » ;
+  `Webhook.List` du détecteur montre exactement 3 webhooks `hestia_smoke`, jamais 0 ni 6 une fois la passe finie.
+- [ ] Rejouer la même resynchronisation sans rien changer : aucune écriture de webhook (rien au journal).
+- [ ] Débrancher toutes les prises relais, réveiller le détecteur : journal « aucun relais joignable à l'instant,
+  webhooks laissés en place » ; ses webhooks sont intacts. Rebrancher une prise, réveiller : relais de nouveau visé.
+- [ ] Changer le sujet ntfy, puis couper et rétablir le courant de la prise relais : un test d'alarme arrive bien sur le
+  **nouveau** sujet (le sujet survit au redémarrage de la prise).
+- [ ] Coupure sur alarme : décocher une prise, enregistrer → `Webhook.List` ne montre qu'un webhook `hestia_smoke_cutoff`,
+  avec la nouvelle liste.
+
+**Installation neuve ou importée (ntfy jamais réglé)**
+
+- [ ] Téléphone A avec ntfy réglé, plannings et minuteur de bouton notifiés. Exporter, importer sur un téléphone B neuf :
+  message « Configuration restaurée. Si vous utilisez ntfy, ressaisissez votre sujet… ». Ouvrir le Tableau de B :
+  journal « ntfy @ … : jamais réglé ici, appareil laissé tel quel » ; les notifications de A arrivent toujours.
+- [ ] Sur B, activer ntfy **sans** coller de sujet : rien n'est réécrit. Coller le sujet : resynchronisation normale.
+- [ ] Sur B avec un détecteur : journal « Relais fumée : ntfy jamais réglé ici… », le relais posé par A relaie toujours.
+
+**Sauvegarde**
+
+- [ ] Importer un fichier avec une adresse `192.168.1.96:8080`, un type inconnu ou deux fois la même adresse et le même
+  canal : « Fichier invalide ou incompatible. », la liste d'appareils est **inchangée**, journal « Import refusé : … ».
+
+**Plannings**
+
+- [ ] Prise avec 10 scripts : modifier l'heure d'un planning avec seuil → enregistré (script de coupure réécrit en place,
+  même numéro dans `Script.List`).
+- [ ] Prise pleine, **créer** un planning avec seuil : « Cet appareil n'a plus de place pour un script de coupure de plus… ».
+- [ ] Quitter l'écran pendant « Enregistrement » d'un planning : `Schedule.List` montre bien les deux programmes, pas d'allumage seul.
+- [ ] Planning avec seuil dont la lecture du script échoue (faux appareil : `Script.GetCode` en erreur) : ligne
+  « Seuil de coupure pas encore relu… », édition et pause inactives, suppression possible ; le seuil réapparaît à la lecture suivante.
+- [ ] Planning Unique : après son extinction, appli fermée, `Schedule.List` ne contient plus ses deux programmes.
+
+**Présence, « couper pour aujourd'hui »**
+
+- [ ] Présence 22:00 → 01:30, coupée pour aujourd'hui à 21:00 : la lampe ne se rallume ni à minuit, ni à 1 h, ni à
+  l'heure du changement de jour UTC ; elle reprend normalement le lendemain soir.
+- [ ] Même scénario avec un minuteur de bouton sur le canal : le bouton arme son minuteur jusqu'à la même échéance, plus après.
+
+**Minuteur avec coupure sur seuil**
+
+- [ ] Faux appareil refusant `Script.Create` : lancer « sans limite de durée » avec seuil → la prise est rééteinte et le
+  Tableau affiche « La coupure automatique n'a pas pu être installée… ». Prise injoignable : « La prise n'a pas répondu… ».
