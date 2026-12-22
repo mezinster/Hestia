@@ -174,7 +174,7 @@ fun SettingsScreen(
         if (granted) {
             viewModel.setNotificationsEnabled(true)
         } else {
-            Toast.makeText(context, context.getString(R.string.settings_notifications_denied), Toast.LENGTH_LONG).show()
+            Toast.makeText(context, R.string.settings_notifications_denied, Toast.LENGTH_LONG).show()
         }
     }
     val onToggleNotifications: (Boolean) -> Unit = { enabled ->
@@ -197,14 +197,14 @@ fun SettingsScreen(
     // Retour utilisateur (export/import) en Toast.
     LaunchedEffect(backupMessage) {
         backupMessage?.let {
-            Toast.makeText(context, context.getString(it.res), Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
             viewModel.consumeBackupMessage()
         }
     }
 
     LaunchedEffect(cloudTestMessage) {
         cloudTestMessage?.let {
-            Toast.makeText(context, context.getString(it.res), Toast.LENGTH_LONG).show()
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
             viewModel.consumeCloudTestMessage()
         }
     }

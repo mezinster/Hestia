@@ -136,7 +136,7 @@ fun DetailScreen(
     // injoignable au moment du clic, sans ce message on penserait à un bug (retour David, 2026-09-03).
     LaunchedEffect(cutoffMessage) {
         cutoffMessage?.let {
-            Toast.makeText(context, context.getString(it.res), Toast.LENGTH_LONG).show()
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
             viewModel.consumeCutoffMessage()
         }
     }

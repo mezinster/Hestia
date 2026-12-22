@@ -130,14 +130,14 @@ fun AddEditDeviceScreen(
 
     LaunchedEffect(state.firmwareInstallMessage) {
         state.firmwareInstallMessage?.let {
-            Toast.makeText(context, context.getString(it.res), Toast.LENGTH_LONG).show()
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
             viewModel.consumeFirmwareInstallMessage()
         }
     }
 
     LaunchedEffect(state.rebootMessage) {
         state.rebootMessage?.let {
-            Toast.makeText(context, context.getString(it.res), Toast.LENGTH_LONG).show()
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
             viewModel.consumeRebootMessage()
         }
     }
