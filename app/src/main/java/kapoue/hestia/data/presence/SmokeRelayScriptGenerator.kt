@@ -56,9 +56,11 @@ object SmokeRelayScriptGenerator {
         topic?.let { "\"${NtfyScriptSupport.jsString(it)}\"" } ?: "null"
 
     /**
-     * Premier déploiement (ou reprise après script arrêté/mort) ; les mises à jour ultérieures
-     * (nouveau détecteur, renommage, changement de sujet ntfy) passent par les `eval*` ci-dessous,
-     * sans jamais redémarrer — même discipline que les autres scripts superviseurs de Hestia.
+     * Code complet du relais. Réécrit en entier à chaque resynchronisation (nouveau détecteur,
+     * renommage, changement de sujet ntfy) depuis le 2026-12-22 : une mise à jour par `Script.Eval`
+     * ne changeait que la mémoire du script, perdue au premier redémarrage de la prise, qui
+     * repartait alors sur le sujet et les noms du premier déploiement. Sans état à conserver, le
+     * relais se redémarre sans rien perdre.
      */
     fun generate(topic: String?, names: List<DeviceName>, bodies: Bodies): String = """
         // Généré par Hestia — relais ntfy pour les détecteurs de fumée (webhook natif GET-only)
@@ -81,33 +83,6 @@ object SmokeRelayScriptGenerator {
           Shelly.call("HTTP.Request", { method: "POST", url: "https://ntfy.sh/" + CFG.topic, body: body, timeout: 5, headers: { Title: name } });
         }
     """.trimIndent()
-
-    /** Code `Script.Eval` pour changer le sujet ntfy (activation/désactivation comprise, `null` = pas de notif). */
-    fun evalSetTopic(topic: String?): String = "CFG.topic = ${topicLiteral(topic)};"
-
-    /** Code `Script.Eval` pour changer les 3 textes de notif (langue de l'app, voir strings.xml). */
-    fun evalSetBodies(bodies: Bodies): String = "CFG.bodies = ${bodiesLiteral(bodies)};"
-
-    /**
-     * Code `Script.Eval` pour ajouter/remplacer le nom associé à [mac] — reconstruit via un
-     * tableau tampon (`for`+`push`), jamais de recherche par clé dynamique sur un objet (même
-     * prudence que [ButtonTimerScriptGenerator.evalUpsertChannel]).
-     */
-    fun evalUpsertName(mac: String, name: String): String {
-        val escapedName = NtfyScriptSupport.jsString(name)
-        return """
-        (function () {
-          let kept = [];
-          let found = false;
-          for (let i = 0; i < CFG.names.length; i++) {
-            if (CFG.names[i][0] === "$mac") { kept.push(["$mac", "$escapedName"]); found = true; }
-            else { kept.push(CFG.names[i]); }
-          }
-          if (!found) kept.push(["$mac", "$escapedName"]);
-          CFG.names = kept;
-        })();
-        """.trimIndent()
-    }
 
     /** Code `Script.Eval` pour retirer le nom associé à [mac] (détecteur supprimé de Hestia) ; ne fait rien s'il est absent. */
     fun evalRemoveName(mac: String): String = """

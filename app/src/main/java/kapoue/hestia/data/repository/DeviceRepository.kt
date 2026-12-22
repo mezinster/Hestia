@@ -3093,6 +3093,15 @@ class DeviceRepository @Inject constructor(
         val all = getDevicesOnce().filterNot { it.ipAddress.startsWith(DEMO_IP_PREFIX) }
         val detectors = all.filter { it.type == DeviceType.SMOKE_DETECTOR }
         if (detectors.isEmpty()) return emptySet()
+        // ntfy jamais réglé ici (voir ntfyNeverSetHere) : cette installation n'a aucun sujet à
+        // relayer. Elle ne pose donc aucun relais, ne réécrit pas ceux qu'une autre installation
+        // a posés et ne touche pas aux webhooks des détecteurs — sinon un relais tout neuf, sans
+        // sujet, pourrait remplacer dans leurs webhooks celui qui relaie vraiment les alarmes.
+        // Détecteurs comptés à jour pour cette génération : tout sera refait au premier réglage.
+        if (ntfyNeverSetHere()) {
+            logger.info(DiagnosticLogger.RPC, "Relais fumée : ntfy jamais réglé ici, relais et webhooks laissés tels quels")
+            return detectors.map { it.id }.toSet()
+        }
 
         val topic = if (appPreferences.ntfyEnabled.value) appPreferences.ntfyTopic.value else null
         val bodies = SmokeRelayScriptGenerator.Bodies(
@@ -3148,9 +3157,8 @@ class DeviceRepository @Inject constructor(
     }
 
     /**
-     * Déploie ou met à jour `hestia_smoke_relay` sur [device] si possible : mise à jour ciblée par
-     * `Script.Eval` si déjà vivant (mémoire des autres détecteurs déjà relayés inchangée), premier
-     * déploiement sinon — mais **jamais** si l'appareil est déjà saturé (3 scripts actifs, cf.
+     * Déploie ou réécrit `hestia_smoke_relay` sur [device] si possible (code complet à chaque
+     * fois, sujet, noms et textes compris) — mais **jamais** si l'appareil est déjà saturé (3 scripts actifs, cf.
      * [MAX_ENABLED_SCRIPTS_PER_DEVICE]) sans que ce script y soit déjà : toujours évictable par un vrai
      * réglage métier, jamais l'inverse.
      * @return [RelayDeploy.Ready] si prêt à recevoir des appels, [RelayDeploy.NoRoom] si saturé,
@@ -3174,29 +3182,25 @@ class DeviceRepository @Inject constructor(
             create.getOrNull()?.id ?: return if (create is RpcResult.RpcError) RelayDeploy.NoRoom else RelayDeploy.Failed
         }
 
-        // ntfy jamais réglé ici (voir ntfyNeverSetHere) : un relais déjà posé garde le sujet
-        // qu'une autre installation y a mis — l'effacer couperait le relais des alarmes fumée
-        // vers le téléphone, sans aucun signe. Arrêté, il est relancé sur son propre code (qui
-        // contient ce sujet) au lieu d'être réécrit.
-        val keepTopic = existing != null && ntfyNeverSetHere()
-        if (existing == null || (!existing.running && !keepTopic)) {
-            val code = SmokeRelayScriptGenerator.generate(topic, names, bodies)
-            rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return RelayDeploy.Failed }
-            rpcClient.scriptSetConfig(ip, scriptId, enable = true)
-            rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return RelayDeploy.Failed }
-        } else {
-            if (!existing.running) {
-                rpcClient.scriptSetConfig(ip, scriptId, enable = true)
-                rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return RelayDeploy.Failed }
-            }
-            if (keepTopic) {
-                logger.info(DiagnosticLogger.RPC, "Relais fumée @ $ip : ntfy jamais réglé ici, sujet en place gardé")
-            } else {
-                rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetTopic(topic))
-            }
-            rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetBodies(bodies))
-            for (n in names) rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalUpsertName(n.mac, n.name))
+        // Le code enregistré est toujours réécrit en entier, jamais seulement corrigé en mémoire
+        // par Script.Eval comme jusqu'au 2026-12-22 : le sujet, les noms et les textes changés par
+        // Eval ne survivaient pas à un redémarrage de la prise (coupure de courant), qui repartait
+        // sur le code du premier déploiement — ancien sujet, ou aucun sujet et plus aucune alarme
+        // relayée. Le relais ne retient rien d'un appel à l'autre : l'arrêter une seconde ne perd
+        // rien.
+        val code = SmokeRelayScriptGenerator.generate(topic, names, bodies)
+        if (existing?.running == true) rpcClient.scriptStop(ip, scriptId)
+        val written = rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull() == null
+        if (!written && existing == null) return RelayDeploy.Failed
+        rpcClient.scriptSetConfig(ip, scriptId, enable = true)
+        // Écriture ratée sur un relais déjà en place : il est relancé sur son ancien code, qui
+        // vaut mieux que plus de relais du tout, et le passage est compté à refaire.
+        val started = rpcClient.scriptStart(ip, scriptId).errorOrNull() == null
+        if (!written) {
+            logger.warn(DiagnosticLogger.RPC, "Relais fumée @ $ip : code non réécrit, ancien relais ${if (started) "relancé" else "resté arrêté"} — à refaire")
+            return RelayDeploy.Failed
         }
+        if (!started) return RelayDeploy.Failed
         return RelayDeploy.Ready(ip, scriptId)
     }
 
