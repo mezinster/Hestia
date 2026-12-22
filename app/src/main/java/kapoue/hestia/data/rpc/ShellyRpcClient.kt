@@ -13,6 +13,7 @@ import kapoue.hestia.data.rpc.model.RpcRequest
 import kapoue.hestia.data.rpc.model.ScheduleCall
 import kapoue.hestia.data.rpc.model.ScheduleCreateResult
 import kapoue.hestia.data.rpc.model.ScheduleDeleteResult
+import kapoue.hestia.data.rpc.model.ScheduleJob
 import kapoue.hestia.data.rpc.model.ScheduleListResult
 import kapoue.hestia.data.rpc.model.ScriptCreateResult
 import kapoue.hestia.data.rpc.model.ScriptEvalResult
@@ -477,7 +478,78 @@ class ShellyRpcClient @Inject constructor(
     ): RpcResult<ScheduleCreateResult> = call(
         ip,
         "Schedule.Create",
-        buildJsonObject {
+        scheduleBody(null, timespec, control, channelId, on, scriptCallMethod, scriptId, scriptCode, ntfyTopic, ntfyTitle, ntfyBody, enable),
+        ScheduleCreateResult.serializer(),
+    )
+
+    /**
+     * Réécrit **sur place** le programme [id] : même contenu que [scheduleCreate] aurait créé, sans
+     * changer son numéro. Sert à modifier un planning sur un appareil arrivé à ses 20 programmes,
+     * où créer la nouvelle version avant de retirer l'ancienne est impossible.
+     */
+    suspend fun scheduleRewrite(
+        ip: String,
+        id: Int,
+        timespec: String,
+        control: ChannelControl,
+        channelId: Int,
+        on: Boolean,
+        scriptCallMethod: String? = null,
+        scriptId: Int? = null,
+        scriptCode: String? = null,
+        ntfyTopic: String? = null,
+        ntfyTitle: String? = null,
+        ntfyBody: String? = null,
+        enable: Boolean = true,
+    ): RpcResult<ScheduleDeleteResult> = call(
+        ip,
+        "Schedule.Update",
+        scheduleBody(id, timespec, control, channelId, on, scriptCallMethod, scriptId, scriptCode, ntfyTopic, ntfyTitle, ntfyBody, enable),
+        ScheduleDeleteResult.serializer(),
+    )
+
+    /** Remet le programme [job] exactement tel qu'il a été lu (heure, appels, état) — retour en arrière d'une réécriture sur place. */
+    suspend fun scheduleRestore(ip: String, job: ScheduleJob): RpcResult<ScheduleDeleteResult> =
+        call(
+            ip,
+            "Schedule.Update",
+            buildJsonObject {
+                put("id", job.id)
+                put("enable", job.enable)
+                put("timespec", job.timespec)
+                put(
+                    "calls",
+                    buildJsonArray {
+                        job.calls.forEach { c ->
+                            add(
+                                buildJsonObject {
+                                    put("method", c.method)
+                                    c.params?.let { put("params", it) }
+                                },
+                            )
+                        }
+                    },
+                )
+            },
+            ScheduleDeleteResult.serializer(),
+        )
+
+    /** Paramètres communs à `Schedule.Create` ([id] nul) et `Schedule.Update` ([id] du programme réécrit). */
+    private fun scheduleBody(
+        id: Int?,
+        timespec: String,
+        control: ChannelControl,
+        channelId: Int,
+        on: Boolean,
+        scriptCallMethod: String?,
+        scriptId: Int?,
+        scriptCode: String?,
+        ntfyTopic: String?,
+        ntfyTitle: String?,
+        ntfyBody: String?,
+        enable: Boolean,
+    ): JsonObject = buildJsonObject {
+            if (id != null) put("id", id)
             put("enable", enable)
             put("timespec", timespec)
             put(
@@ -503,9 +575,7 @@ class ShellyRpcClient @Inject constructor(
                     }
                 },
             )
-        },
-        ScheduleCreateResult.serializer(),
-    )
+        }
 
     /**
      * Remplace les appels du programme [id] par [calls] (même forme que dans `Schedule.List`),

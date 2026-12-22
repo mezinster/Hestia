@@ -1920,6 +1920,12 @@ class DeviceRepository @Inject constructor(
         scriptId: Int?,
         /** Faux = programmes créés désactivés (réécriture d'un planning désactivé sur l'appareil). */
         enabled: Boolean = true,
+        /**
+         * (allumage, extinction) à réécrire **sur place** au lieu de créer deux programmes : pour
+         * un appareil plein. En cas d'échec rien n'est supprimé ; c'est à l'appelant de remettre
+         * les programmes comme avant.
+         */
+        replace: Pair<Int, Int>? = null,
     ): Pair<Int, Int>? {
         val startMin = startHour * 60 + startMinute
         val endMin = endHour * 60 + endMinute
@@ -1934,6 +1940,24 @@ class DeviceRepository @Inject constructor(
             ScheduleCodec.timespec(endHour, endMinute, offDays)
         }
         val ntfy = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)
+        if (replace != null) {
+            val (onJob, offJob) = replace
+            rpcClient.scheduleRewrite(
+                ip, offJob, offTimespec, channelControlFor(device), device.switchId, on = false,
+                scriptCallMethod = if (scriptId != null) "Script.Eval" else null,
+                scriptId = scriptId,
+                scriptCode = if (scriptId != null) "planEnd()" else null,
+                ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
+                enable = enabled,
+            ).errorOrNull()?.let { return null }
+            rpcClient.scheduleRewrite(
+                ip, onJob, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
+                ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
+                enable = enabled,
+            ).errorOrNull()?.let { return null }
+            if (date != null) makeOnceSelfCleaning(ip, onJob, offJob)
+            return replace
+        }
         val offId = rpcClient.scheduleCreate(
             ip, offTimespec, channelControlFor(device), device.switchId, on = false,
             // Avec seuil : le script décide lui-même de notifier la fin (planEnd) — pas de ntfy
@@ -2208,9 +2232,14 @@ class DeviceRepository @Inject constructor(
             is RpcResult.Failure -> return CreatePlanningResult.Error
         }
         val existing = state.plannings
-        // La nouvelle réalisation est créée avant de retirer l'ancienne : il faut deux programmes
-        // libres le temps de l'échange (un seul suffirait seulement en remplaçant sur place).
-        if (marginMinutes == null && state.deviceFull) return CreatePlanningResult.DeviceProgramsFull
+        // D'ordinaire la nouvelle réalisation est créée avant de retirer l'ancienne, ce qui
+        // demande deux programmes libres le temps de l'échange. Appareil plein : un planning précis
+        // qui reste précis est réécrit **sur place** (mêmes numéros de programmes), et remis tel
+        // quel si la réécriture échoue en route. Seul un passage présence → précis, qui a besoin
+        // de deux programmes de plus, reste impossible.
+        val oldJobIds = old.onJobId?.let { on -> old.offJobId?.let { off -> on to off } }
+        val inPlace = state.deviceFull && marginMinutes == null && !old.isPresence && oldJobIds != null
+        if (marginMinutes == null && state.deviceFull && !inPlace) return CreatePlanningResult.DeviceProgramsFull
         // Un passage présence → précis consomme un nouveau programme cron : à vérifier contre la
         // limite (jamais nécessaire dans les autres cas, le compte de programmes cron ne peut pas
         // augmenter : précis → précis remplace à l'identique, tout le reste libère un programme).
@@ -2271,10 +2300,25 @@ class DeviceRepository @Inject constructor(
         // Un planning désactivé depuis l'interface web de l'appareil le reste après réécriture
         // (modification, resynchronisation ntfy, mise à niveau) : Hestia ne le réactive jamais seul.
         val keepEnabled = jobsEnabledAfterWrite(week, state.currentWeek, previous = old.takeUnless { it.isPresence })
+        // Réécriture sur place : les deux programmes sont d'abord relus tels quels, pour pouvoir
+        // les remettre à l'identique. Sans cette copie, on ne commence pas.
+        val originals = if (inPlace) {
+            val wanted = setOf(oldJobIds!!.first, oldJobIds.second)
+            rpcClient.scheduleList(ip).getOrNull()?.jobs?.filter { it.id in wanted }?.takeIf { it.size == 2 }
+                ?: return CreatePlanningResult.Error
+        } else {
+            emptyList()
+        }
+        suspend fun restoreOriginals() {
+            val restored = originals.map { rpcClient.scheduleRestore(ip, it) is RpcResult.Success }.all { it }
+            logger.warn(DiagnosticLogger.RPC, "Planning ${old.onJobId} (${device.name}) : réécriture sur place interrompue, ${if (restored) "programmes remis comme avant" else "retour en arrière incomplet"}")
+        }
         val jobs = createPlanningJobs(
             ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId, enabled = keepEnabled,
+            replace = oldJobIds.takeIf { inPlace },
         )
         if (jobs == null) {
+            if (inPlace) restoreOriginals()
             // Un script réutilisé appartient encore à l'ancien planning, resté en place : on le garde.
             if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
             return CreatePlanningResult.Error
@@ -2286,10 +2330,11 @@ class DeviceRepository @Inject constructor(
             val oldIds = listOfNotNull(old.onJobId, old.offJobId)
             val newIds = listOf(jobs.first, jobs.second)
             val written = rewriteWeekKey(ip, device.switchId) { stored ->
+                // Sur place, anciens et nouveaux numéros sont les mêmes : retirés puis réétiquetés.
                 (stored ?: week?.let { WeekPlan(it) })?.without(oldIds)?.with(week, newIds)
             }
             if (!written) {
-                newIds.forEach { rpcClient.scheduleDelete(ip, it) }
+                if (inPlace) restoreOriginals() else newIds.forEach { rpcClient.scheduleDelete(ip, it) }
                 if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
                 return CreatePlanningResult.Error
             }
@@ -2301,8 +2346,11 @@ class DeviceRepository @Inject constructor(
             val windows = existing.filter { it.isPresence }.map { it.toPresenceWindow() }
             setPresenceWindows(device, windows.filterNot { it.matchesPlanning(old) })
         } else {
-            old.onJobId?.let { rpcClient.scheduleDelete(ip, it) }
-            old.offJobId?.let { rpcClient.scheduleDelete(ip, it) }
+            // Réécrits sur place, les programmes de l'ancien planning SONT ceux du nouveau.
+            if (!inPlace) {
+                old.onJobId?.let { rpcClient.scheduleDelete(ip, it) }
+                old.offJobId?.let { rpcClient.scheduleDelete(ip, it) }
+            }
             if (reusedScriptId == null) old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
         }
         if (keepEnabled) applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
