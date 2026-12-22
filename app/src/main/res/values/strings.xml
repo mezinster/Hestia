@@ -400,7 +400,8 @@
     <string name="firmware_up_to_date">%1$s: up to date (version %2$s).</string>
     <string name="firmware_update_available">%1$s: update available. Installed version: %2$s. Available version: %3$s.</string>
     <string name="firmware_beta_only">%1$s: up to date (version %2$s). A beta version (%3$s) is available — Hestia only offers stable updates.</string>
-    <string name="firmware_check_error">Check failed. Make sure the device is reachable.</string>
+    <string name="firmware_check_error">Couldn\'t check. The device must be switched on and answer on your home Wi-Fi (not remotely).</string>
+    <string name="firmware_local_only">The device isn\'t answering on the local network. Updating and restarting only work on your home Wi-Fi, with the device switched on.</string>
     <string name="tile_firmware_update_banner">Update available</string>
     <string name="tile_tls_banner_required">Encrypted connection to confirm</string>
     <string name="tile_tls_banner_changed">Certificate changed</string>
@@ -412,7 +413,7 @@
     <string name="firmware_install_confirm_title">Install the update?</string>
     <string name="firmware_install_confirm_message">The device will restart to apply the update: whatever it powers will be cut for a few seconds. Don\'t unplug it during the operation.</string>
     <string name="firmware_install_confirm_ok">Install</string>
-    <string name="firmware_install_started">Installation started. The device will restart.</string>
+    <string name="firmware_install_started">Installation started. The device will restart, sometimes twice in a row: leave it plugged in for a few minutes.</string>
     <string name="firmware_install_error">Failed to start the installation. Try again.</string>
 
     <!-- Redémarrage manuel (dépannage), sous la section firmware -->

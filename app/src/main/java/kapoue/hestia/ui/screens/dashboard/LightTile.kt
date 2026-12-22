@@ -86,7 +86,7 @@ fun LightTile(
             if (accessIssue != null) {
                 AccessIssueBanner(issue = accessIssue, onClick = onOpenFirmware)
             }
-            if (tile.device.firmwareUpdateAvailable) {
+            if (tile.showsFirmwareBanner()) {
                 FirmwareUpdateBanner(onClick = onOpenFirmware)
             }
         }

@@ -2307,8 +2307,15 @@ class DeviceRepository @Inject constructor(
         // même jour sur Shelly.Update) était indiscernable d'un vrai échec sans aller vérifier la
         // version installée à la main.
         logger.info(DiagnosticLogger.RPC, "Firmware $ip : version installée $installed, ${checkResult.describeForLog()}")
+        // Le bandeau « Maj dispo » du Tableau suit la dernière vérification, quelle qu'elle soit
+        // (2026-12-22) : jusque-là seul le passage automatique le posait, et un « Vérifier » à la
+        // main qui trouvait l'appareil à jour le laissait affiché jusqu'au lendemain.
+        setFirmwareUpdateAvailable(device, checkResult is FirmwareCheckResult.UpdateAvailable)
         return checkResult
     }
+
+    /** Vrai pour un appareil factice du mode démo : aucun appel réseau n'a de sens pour lui. */
+    fun isDemoDevice(device: Device): Boolean = device.ipAddress.startsWith(DEMO_IP_PREFIX)
 
     private fun FirmwareCheckResult.describeForLog(): String = when (this) {
         is FirmwareCheckResult.UpToDate -> "à jour"
@@ -2411,19 +2418,20 @@ class DeviceRepository @Inject constructor(
      */
     suspend fun checkFirmwareUpdatesIfDue() {
         val today = LocalDate.now().toString()
-        if (appPreferences.lastFirmwareCheckDate == today) return
         val byIp = getDevicesOnce().groupBy { it.ipAddress }
-        for (members in byIp.values) {
+        for ((address, members) in byIp) {
             val first = members.first()
             if (first.ipAddress.startsWith(DEMO_IP_PREFIX)) continue
-            val cloudEnabled = (getCloudInfo(first) as? CloudInfo.Available)?.enabled == true
-            if (!cloudEnabled) continue
-            val result = checkFirmwareUpdate(first)
-            val available = result is FirmwareCheckResult.UpdateAvailable
-            // Lignes relues en base : l'instantané date d'avant les appels réseau ci-dessus.
-            deviceDao.updateFresh(members.map { it.id }) { it.copy(firmwareUpdateAvailable = available) }
+            // Par appareil (2026-12-22) : n'est noté « vu aujourd'hui » que celui qui a répondu.
+            // Un appareil injoignable à ce lancement-ci est retenté au lancement suivant, au lieu
+            // d'attendre le lendemain comme avec la date unique d'avant.
+            if (appPreferences.firmwareCheckedOn(address) == today) continue
+            val cloud = getCloudInfo(first) as? CloudInfo.Available ?: continue
+            // Cloud coupé : pas de consentement, rien à demander aujourd'hui (réponse reçue : noté).
+            // Le bandeau est posé ou levé par checkFirmwareUpdate lui-même.
+            if (cloud.enabled && checkFirmwareUpdate(first) is FirmwareCheckResult.Error) continue
+            appPreferences.setFirmwareCheckedOn(address, today, byIp.keys)
         }
-        appPreferences.lastFirmwareCheckDate = today
     }
 
     /**
@@ -2447,9 +2455,13 @@ class DeviceRepository @Inject constructor(
         }
     }
 
-    private suspend fun clearFirmwareUpdateAvailable(device: Device) {
+    private suspend fun clearFirmwareUpdateAvailable(device: Device) = setFirmwareUpdateAvailable(device, false)
+
+    /** Pose ou lève le bandeau « Maj dispo » pour tous les canaux de l'appareil physique de [device]. */
+    private suspend fun setFirmwareUpdateAvailable(device: Device, available: Boolean) {
         val ids = (listOf(device) + siblingsSharingIp(device)).map { it.id }
-        deviceDao.updateFresh(ids) { it.copy(firmwareUpdateAvailable = false) }
+        // Lignes relues en base : l'instantané de l'appelant date d'avant ses appels réseau.
+        deviceDao.updateFresh(ids) { it.copy(firmwareUpdateAvailable = available) }
     }
 
     /**

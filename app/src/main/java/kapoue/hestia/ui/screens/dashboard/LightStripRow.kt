@@ -80,7 +80,7 @@ fun LightStripRow(
                 AccessIssueBanner(issue = accessIssue, onClick = { onOpenFirmware(members.first().device.id) })
             }
             // Firmware partagé par tous les canaux d'un même appareil : un seul bandeau.
-            if (members.any { it.device.firmwareUpdateAvailable }) {
+            if (members.any { it.showsFirmwareBanner() }) {
                 FirmwareUpdateBanner(onClick = { onOpenFirmware(members.first().device.id) })
             }
         }

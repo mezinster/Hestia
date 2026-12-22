@@ -272,6 +272,7 @@ fun AddEditDeviceScreen(
                         deviceType = state.type,
                         driver = state.driver,
                         result = state.firmwareCheck,
+                        localReachable = state.localReachable,
                         checking = state.firmwareChecking,
                         installing = state.firmwareInstalling,
                         rebooting = state.rebooting,
@@ -812,6 +813,7 @@ private fun FirmwareSection(
     deviceType: DeviceType,
     driver: DriverType,
     result: FirmwareCheckResult?,
+    localReachable: Boolean,
     checking: Boolean,
     installing: Boolean,
     rebooting: Boolean,
@@ -830,6 +832,16 @@ private fun FirmwareSection(
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
         )
+
+        // Hors du réseau local : rien de ce qui suit ne passerait, on le dit à la place.
+        if (!localReachable) {
+            Text(
+                text = stringResource(R.string.firmware_local_only),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            return@Column
+        }
 
         when (result) {
             null -> Text(

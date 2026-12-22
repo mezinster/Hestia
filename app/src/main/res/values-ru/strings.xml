@@ -384,7 +384,8 @@
     <string name="firmware_up_to_date">%1$s: установлена последняя версия (%2$s).</string>
     <string name="firmware_update_available">%1$s: доступно обновление. Установленная версия: %2$s. Доступная версия: %3$s.</string>
     <string name="firmware_beta_only">%1$s: установлена последняя версия (%2$s). Доступна бета-версия (%3$s) — Hestia предлагает только стабильные обновления.</string>
-    <string name="firmware_check_error">Не удалось проверить. Убедись, что устройство доступно.</string>
+    <string name="firmware_check_error">Не удалось проверить. Устройство должно быть включено и отвечать в домашней сети Wi-Fi (не удалённо).</string>
+    <string name="firmware_local_only">Устройство не отвечает в локальной сети. Обновление и перезагрузка работают только в домашней сети Wi-Fi, когда устройство включено.</string>
     <string name="tile_firmware_update_banner">Есть обновление</string>
     <string name="tile_tls_banner_required">Подтверди шифрованное соединение</string>
     <string name="tile_tls_banner_changed">Сертификат изменился</string>
@@ -396,7 +397,7 @@
     <string name="firmware_install_confirm_title">Установить обновление?</string>
     <string name="firmware_install_confirm_message">Устройство перезагрузится, чтобы применить обновление: всё, что к нему подключено, обесточится на несколько секунд. Не отключай его от сети во время обновления.</string>
     <string name="firmware_install_confirm_ok">Установить</string>
-    <string name="firmware_install_started">Установка началась. Устройство перезагрузится.</string>
+    <string name="firmware_install_started">Установка запущена. Устройство перезагрузится, иногда дважды подряд: оставь его включённым в розетку на несколько минут.</string>
     <string name="firmware_install_error">Не удалось начать установку. Попробуй ещё раз.</string>
 
     <!-- Redémarrage manuel (dépannage), sous la section firmware -->
