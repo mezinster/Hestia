@@ -474,6 +474,9 @@
     <string name="planning_empty">Aucun planning.</string>
     <string name="planning_add">Ajouter un planning</string>
     <string name="planning_limit_reached">Maximum de 10 plannings atteint.</string>
+    <string name="planning_script_limit_reached">Cet appareil n\'a plus de place pour un script de coupure de plus. Enregistre le planning sans seuil, ou supprime un planning qui en a un.</string>
+    <string name="planning_error_threshold_unread">Le seuil de coupure de ce planning n\'a pas pu être relu sur la prise : rien n\'a été modifié. Rouvre cet écran quand la prise répond, puis réessaie.</string>
+    <string name="planning_row_threshold_unread">Seuil de coupure pas encore relu : modification et pause indisponibles pour l\'instant.</string>
     <string name="planning_delete">Supprimer le planning</string>
     <string name="planning_delete_title">Supprimer ce planning ?</string>
     <string name="planning_delete_message">Le planning %1$s sera retiré de la prise.</string>

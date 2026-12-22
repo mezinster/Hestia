@@ -480,6 +480,9 @@
     <string name="planning_empty">No plannings.</string>
     <string name="planning_add">Add a planning</string>
     <string name="planning_limit_reached">Maximum of 10 plannings reached.</string>
+    <string name="planning_script_limit_reached">This device has no room left for another cut-off script. Save the planning without a threshold, or delete a planning that has one.</string>
+    <string name="planning_error_threshold_unread">The cut-off threshold of this planning could not be read from the outlet, so nothing was changed. Reopen this screen once the outlet responds, then try again.</string>
+    <string name="planning_row_threshold_unread">Cut-off threshold not read yet: editing and pausing are unavailable for now.</string>
     <string name="planning_delete">Delete planning</string>
     <string name="planning_delete_title">Delete this planning?</string>
     <string name="planning_delete_message">The %1$s planning will be removed from the outlet.</string>

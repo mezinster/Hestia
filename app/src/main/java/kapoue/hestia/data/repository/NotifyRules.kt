@@ -67,10 +67,14 @@ data class PlanningSplit(val rewriteNow: List<Planning>, val inSlot: List<Planni
 /**
  * Sépare les plannings avec coupure sur seuil (jamais une présence) dans leur créneau à [now] —
  * les réécrire maintenant relancerait leur script de coupure en plein créneau, ils attendent le
- * lancement suivant — de tous les autres, réécrits tout de suite.
+ * lancement suivant — de tous les autres, réécrits tout de suite. Un planning dont le seuil n'a
+ * pas pu être relu (voir [Planning.thresholdUnread]) attend lui aussi, quel que soit son créneau.
  */
 fun splitThresholdInSlot(plannings: List<Planning>, now: LocalDateTime): PlanningSplit {
-    val (inSlot, rewriteNow) = plannings.partition { !it.isPresence && it.cutoffThresholdW != null && it.isActiveAt(now) }
+    // Seuil non relu : jamais réécrit non plus (il le serait sans seuil), retenté au lancement suivant.
+    val (inSlot, rewriteNow) = plannings.partition {
+        !it.isPresence && (it.thresholdUnread || (it.cutoffThresholdW != null && it.isActiveAt(now)))
+    }
     return PlanningSplit(rewriteNow, inSlot)
 }
 

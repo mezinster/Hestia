@@ -1627,6 +1627,29 @@ class DeviceRepository @Inject constructor(
         date: LocalDate? = null,
         cutoffThresholdW: Int? = null,
         marginMinutes: Int? = null,
+    ): CreatePlanningResult = planningWrite {
+        createPlanningNow(device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+    }
+
+    /**
+     * Mène une écriture de planning jusqu'au bout, même si l'appelant est annulé en route (écran
+     * quitté pendant l'enregistrement). Une écriture enchaîne plusieurs appels à l'appareil
+     * (script, extinction, allumage, retrait de l'ancienne réalisation) : interrompue au milieu,
+     * elle laissait un script de coupure orphelin, un programme en double ou un planning sans
+     * extinction. Ce n'est pas une tâche de fond : rien ne dure au-delà de ces quelques appels.
+     */
+    private suspend fun <T> planningWrite(block: suspend () -> T): T = withContext(NonCancellable) { block() }
+
+    private suspend fun createPlanningNow(
+        device: Device,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        days: Set<Int>,
+        date: LocalDate?,
+        cutoffThresholdW: Int?,
+        marginMinutes: Int?,
     ): CreatePlanningResult {
         // Filet de sécurité (lot C3) : l'interface ne propose jamais présence ni coupure pour un variateur.
         if (!planningRequestAllowed(device, cutoffThresholdW, marginMinutes)) return CreatePlanningResult.Error
@@ -1673,15 +1696,49 @@ class DeviceRepository @Inject constructor(
         }
 
         val scriptId = if (cutoffThresholdW != null) {
-            createCutoffScript(
-                ip, device.switchId, cutoffThresholdW, device.name,
-                ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty(),
-                notifyCutoff = device.notifies(NotifyKind.CUTOFF),
-            ) ?: return CreatePlanningResult.Error
+            val planEndBody = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty()
+            when (val script = createCutoffScript(ip, device.switchId, cutoffThresholdW, device.name, planEndBody, device.notifies(NotifyKind.CUTOFF))) {
+                is CutoffScriptOutcome.Ready -> script.id
+                CutoffScriptOutcome.NoRoom -> return CreatePlanningResult.ScriptLimitReached
+                CutoffScriptOutcome.Failed -> return CreatePlanningResult.Error
+            }
         } else {
             null
         }
 
+        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        if (jobs == null) {
+            scriptId?.let { rpcClient.scriptDelete(ip, it) }
+            return CreatePlanningResult.Error
+        }
+        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
+        // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
+        // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
+        appPreferences.clearPlanningDisabledToday(device.id)
+        return CreatePlanningResult.Success
+    }
+
+    /**
+     * Crée les deux programmes d'un planning précis, **l'extinction d'abord**, l'allumage ensuite.
+     * Si l'appareil cesse de répondre entre les deux, il reste au pire une extinction seule, sans
+     * effet sur une prise éteinte — dans l'ordre inverse (celui d'avant le 2026-12-22), il restait
+     * un allumage sans extinction : une prise allumée tous les jours et jamais éteinte.
+     * @return (id de l'allumage, id de l'extinction), ou `null` si rien n'est resté sur l'appareil.
+     */
+    private suspend fun createPlanningJobs(
+        ip: String,
+        device: Device,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        days: Set<Int>,
+        date: LocalDate?,
+        cutoffThresholdW: Int?,
+        scriptId: Int?,
+    ): Pair<Int, Int>? {
+        val startMin = startHour * 60 + startMinute
+        val endMin = endHour * 60 + endMinute
         // Créneau de nuit (fin plus tôt que le début) : l'extinction tombe le lendemain.
         val onTimespec = date?.let { ScheduleCodec.timespecOnce(startHour, startMinute, it) }
             ?: ScheduleCodec.timespec(startHour, startMinute, days)
@@ -1693,14 +1750,6 @@ class DeviceRepository @Inject constructor(
             ScheduleCodec.timespec(endHour, endMinute, offDays)
         }
         val ntfy = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)
-        val onId = rpcClient.scheduleCreate(
-            ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
-            ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
-        ).getOrNull()?.id
-        if (onId == null) {
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
-            return CreatePlanningResult.Error
-        }
         val offId = rpcClient.scheduleCreate(
             ip, offTimespec, channelControlFor(device), device.switchId, on = false,
             // Avec seuil : le script décide lui-même de notifier la fin (planEnd) — pas de ntfy
@@ -1710,18 +1759,17 @@ class DeviceRepository @Inject constructor(
             scriptId = scriptId,
             scriptCode = if (scriptId != null) "planEnd()" else null,
             ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
+        ).getOrNull()?.id ?: return null
+        val onId = rpcClient.scheduleCreate(
+            ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
+            ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
         ).getOrNull()?.id
-        if (offId == null) {
-            // Ne pas laisser un allumage orphelin si l'extinction échoue.
-            rpcClient.scheduleDelete(ip, onId)
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
-            return CreatePlanningResult.Error
+        if (onId == null) {
+            // Pas d'extinction orpheline si on peut encore la retirer ; sinon elle est inoffensive.
+            rpcClient.scheduleDelete(ip, offId)
+            return null
         }
-        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
-        // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
-        // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
-        appPreferences.clearPlanningDisabledToday(device.id)
-        return CreatePlanningResult.Success
+        return onId to offId
     }
 
     /**
@@ -1832,24 +1880,71 @@ class DeviceRepository @Inject constructor(
         ntfyTitle: String,
         planEndBody: String,
         notifyCutoff: Boolean,
-    ): Int? {
+    ): CutoffScriptOutcome {
         // Pas d'éviction du relais ici, volontairement : ce script reste enable:false en
         // permanence (voir plus bas), il ne consomme donc jamais de slot dans la limite des 3
         // scripts activés — même raison que ChargeScriptGenerator.SUPERVISOR_SCRIPT_NAME, voir
         // upsertChargeSupervisorChannel.
-        val id = rpcClient.scriptCreate(ip, ChargeScriptGenerator.uniquePlanningScriptName()).getOrNull()?.id ?: return null
+        var create = rpcClient.scriptCreate(ip, ChargeScriptGenerator.uniquePlanningScriptName())
+        if (create is RpcResult.RpcError) {
+            // Refus de l'appareil : le plus souvent sa limite de scripts. Les scripts de coupure
+            // qu'aucun programme n'appelle plus sont retirés, puis un seul nouvel essai.
+            if (removeOrphanCutoffScripts(ip) == 0) return CutoffScriptOutcome.NoRoom
+            create = rpcClient.scriptCreate(ip, ChargeScriptGenerator.uniquePlanningScriptName())
+            if (create is RpcResult.RpcError) return CutoffScriptOutcome.NoRoom
+        }
+        val id = create.getOrNull()?.id ?: return CutoffScriptOutcome.Failed
         val code = cutoffScriptCode(id, switchId, thresholdW, ntfyTitle, planEndBody, notifyCutoff)
         rpcClient.scriptPutCode(ip, id, code).errorOrNull()?.let {
             rpcClient.scriptDelete(ip, id)
-            return null
+            return CutoffScriptOutcome.Failed
         }
         // Pas d'auto-démarrage au boot : c'est le planning (Script.Start dans le cron d'allumage)
         // qui l'active, jamais l'appareil de lui-même.
         rpcClient.scriptSetConfig(ip, id, enable = false).errorOrNull()?.let {
             rpcClient.scriptDelete(ip, id)
-            return null
+            return CutoffScriptOutcome.Failed
         }
-        return id
+        return CutoffScriptOutcome.Ready(id)
+    }
+
+    /**
+     * Retire de l'appareil à [ip] les scripts de coupure de planning orphelins (voir
+     * [orphanCutoffScriptIds]). Ne fait rien si l'une des deux lectures échoue : sans la liste
+     * complète des programmes, on ne peut pas savoir qu'un script n'est plus appelé.
+     * @return le nombre de scripts retirés.
+     */
+    private suspend fun removeOrphanCutoffScripts(ip: String): Int {
+        val scripts = rpcClient.scriptList(ip).getOrNull()?.scripts ?: return 0
+        val jobs = rpcClient.scheduleList(ip).getOrNull()?.jobs ?: return 0
+        var removed = 0
+        for (id in orphanCutoffScriptIds(scripts, jobs)) {
+            if (rpcClient.scriptDelete(ip, id).errorOrNull() == null) removed++
+        }
+        if (removed > 0) logger.info(DiagnosticLogger.RPC, "$removed script(s) de coupure orphelin(s) retiré(s) @ $ip")
+        return removed
+    }
+
+    /**
+     * Réécrit en place le script de coupure [scriptId] d'un planning que l'on modifie (nouveau
+     * seuil, nouveaux textes). Jusqu'au 2026-12-22 chaque modification créait un script neuf avant
+     * de supprimer l'ancien : sur un appareil arrivé à sa limite de scripts, la création était
+     * refusée et la modification ne s'enregistrait jamais. Le script n'est jamais en cours ici :
+     * un planning dans son créneau ne se modifie pas.
+     */
+    private suspend fun rewriteCutoffScript(
+        ip: String,
+        scriptId: Int,
+        switchId: Int,
+        thresholdW: Int,
+        ntfyTitle: String,
+        planEndBody: String,
+        notifyCutoff: Boolean,
+    ): CutoffScriptOutcome {
+        rpcClient.scriptStop(ip, scriptId)
+        val code = cutoffScriptCode(scriptId, switchId, thresholdW, ntfyTitle, planEndBody, notifyCutoff)
+        rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return CutoffScriptOutcome.Failed }
+        return CutoffScriptOutcome.Ready(scriptId)
     }
 
     /**
@@ -1871,9 +1966,30 @@ class DeviceRepository @Inject constructor(
         date: LocalDate? = null,
         cutoffThresholdW: Int? = null,
         marginMinutes: Int? = null,
+    ): CreatePlanningResult = planningWrite {
+        updatePlanningNow(device, old, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+    }
+
+    private suspend fun updatePlanningNow(
+        device: Device,
+        old: Planning,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int,
+        days: Set<Int>,
+        date: LocalDate?,
+        cutoffThresholdW: Int?,
+        marginMinutes: Int?,
     ): CreatePlanningResult {
         // Filet de sécurité (lot C3) : l'interface ne propose jamais présence ni coupure pour un variateur.
         if (!planningRequestAllowed(device, cutoffThresholdW, marginMinutes)) return CreatePlanningResult.Error
+        // Seuil de l'ancien planning non relu : l'appelant n'a pas pu le recopier, réécrire
+        // supprimerait la coupure sans rien dire (voir Planning.thresholdUnread).
+        if (old.thresholdUnread) {
+            logger.warn(DiagnosticLogger.RPC, "Planning ${old.onJobId} (${device.name}) : seuil de coupure non relu, modification refusée")
+            return CreatePlanningResult.ThresholdUnread
+        }
         if (date != null && !onceEndAt(startHour, startMinute, endHour, endMinute, date).isAfter(LocalDateTime.now())) {
             return CreatePlanningResult.PastOnce
         }
@@ -1920,47 +2036,29 @@ class DeviceRepository @Inject constructor(
             return CreatePlanningResult.Success
         }
 
+        // Script de coupure de l'ancien planning réutilisé quand le nouveau en veut un aussi.
+        val reusedScriptId = old.cutoffScriptId?.takeIf { cutoffThresholdW != null }
         val scriptId = if (cutoffThresholdW != null) {
-            createCutoffScript(
-                ip, device.switchId, cutoffThresholdW, device.name,
-                ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty(),
-                notifyCutoff = device.notifies(NotifyKind.CUTOFF),
-            ) ?: return CreatePlanningResult.Error
+            val planEndBody = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)?.endBody.orEmpty()
+            val notifyCutoff = device.notifies(NotifyKind.CUTOFF)
+            val script = if (reusedScriptId != null) {
+                rewriteCutoffScript(ip, reusedScriptId, device.switchId, cutoffThresholdW, device.name, planEndBody, notifyCutoff)
+            } else {
+                createCutoffScript(ip, device.switchId, cutoffThresholdW, device.name, planEndBody, notifyCutoff)
+            }
+            when (script) {
+                is CutoffScriptOutcome.Ready -> script.id
+                CutoffScriptOutcome.NoRoom -> return CreatePlanningResult.ScriptLimitReached
+                CutoffScriptOutcome.Failed -> return CreatePlanningResult.Error
+            }
         } else {
             null
         }
 
-        val onTimespec = date?.let { ScheduleCodec.timespecOnce(startHour, startMinute, it) }
-            ?: ScheduleCodec.timespec(startHour, startMinute, days)
-        val offTimespec = if (date != null) {
-            val offDate = if (endMin < startMin) date.plusDays(1) else date
-            ScheduleCodec.timespecOnce(endHour, endMinute, offDate)
-        } else {
-            val offDays = if (endMin < startMin) ScheduleCodec.nextDay(days) else days
-            ScheduleCodec.timespec(endHour, endMinute, offDays)
-        }
-        val ntfy = ntfyPlanningTexts(device, startHour, startMinute, endHour, endMinute, cutoffThresholdW)
-        val onId = rpcClient.scheduleCreate(
-            ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
-            ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
-        ).getOrNull()?.id
-        if (onId == null) {
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
-            return CreatePlanningResult.Error
-        }
-        val offId = rpcClient.scheduleCreate(
-            ip, offTimespec, channelControlFor(device), device.switchId, on = false,
-            // Avec seuil : le script décide lui-même de notifier la fin (planEnd) — pas de ntfy
-            // dans le programme, qui préviendrait à 18 h même après une coupure sur seuil
-            // (retour David, 2026-09-28). Sans seuil : inchangé, le programme notifie seul.
-            scriptCallMethod = if (scriptId != null) "Script.Eval" else null,
-            scriptId = scriptId,
-            scriptCode = if (scriptId != null) "planEnd()" else null,
-            ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
-        ).getOrNull()?.id
-        if (offId == null) {
-            rpcClient.scheduleDelete(ip, onId)
-            scriptId?.let { rpcClient.scriptDelete(ip, it) }
+        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        if (jobs == null) {
+            // Un script réutilisé appartient encore à l'ancien planning, resté en place : on le garde.
+            if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
             return CreatePlanningResult.Error
         }
         // Nouveaux programmes en place : retirer l'ancienne réalisation.
@@ -1972,7 +2070,7 @@ class DeviceRepository @Inject constructor(
         } else {
             old.onJobId?.let { rpcClient.scheduleDelete(ip, it) }
             old.offJobId?.let { rpcClient.scheduleDelete(ip, it) }
-            old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
+            if (reusedScriptId == null) old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
         }
         applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
         // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
@@ -2023,7 +2121,10 @@ class DeviceRepository @Inject constructor(
      * prise dans la foulée : supprimer l'allumeur sans éteindre laisserait la prise allumée sans
      * extinction prévue.
      */
-    suspend fun deletePlanning(device: Device, planning: Planning): RpcResult<Unit> {
+    suspend fun deletePlanning(device: Device, planning: Planning): RpcResult<Unit> =
+        planningWrite { deletePlanningNow(device, planning) }
+
+    private suspend fun deletePlanningNow(device: Device, planning: Planning): RpcResult<Unit> {
         if (planning.isPresence) {
             val windows = getPresenceWindows(device).getOrNull().orEmpty()
             val result = setPresenceWindows(device, windows.filterNot { it.matchesPlanning(planning) })
@@ -2057,8 +2158,14 @@ class DeviceRepository @Inject constructor(
      * du retrait sur l'appareil — en cas d'échec (appareil injoignable), rien n'est mémorisé et le
      * planning reste tel quel, comme pour une suppression ratée.
      */
-    suspend fun pausePlanning(device: Device, planning: Planning): RpcResult<Unit> {
-        val result = deletePlanning(device, planning)
+    suspend fun pausePlanning(device: Device, planning: Planning): RpcResult<Unit> = planningWrite {
+        // Seuil non relu : le mémo de pause le perdrait, et la reprise recréerait le planning sans
+        // coupure (voir Planning.thresholdUnread). L'écran ne propose pas la pause dans ce cas.
+        if (planning.thresholdUnread) {
+            logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : seuil de coupure non relu, pause refusée")
+            return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
+        }
+        val result = deletePlanningNow(device, planning)
         if (result is RpcResult.Success) {
             pausedPlanningDao.insert(
                 PausedPlanning(
@@ -2074,7 +2181,7 @@ class DeviceRepository @Inject constructor(
                 ),
             )
         }
-        return result
+        result
     }
 
     /**
@@ -2082,17 +2189,17 @@ class DeviceRepository @Inject constructor(
      * normale — un autre planning ou une présence a pu apparaître entre-temps). Le mémo local
      * n'est effacé qu'en cas de succès ; sinon il reste en attente, réessayable.
      */
-    suspend fun resumePlanning(device: Device, paused: PausedPlanning): CreatePlanningResult {
+    suspend fun resumePlanning(device: Device, paused: PausedPlanning): CreatePlanningResult = planningWrite {
         val days = paused.days.split(",").filter { it.isNotBlank() }.map { it.toInt() }.toSet()
         val date = paused.date?.let { LocalDate.parse(it) }
-        val result = createPlanning(
+        val result = createPlanningNow(
             device, paused.startHour, paused.startMinute, paused.endHour, paused.endMinute,
             days, date, paused.cutoffThresholdW, paused.marginMinutes,
         )
         if (result is CreatePlanningResult.Success) {
             pausedPlanningDao.delete(paused)
         }
-        return result
+        result
     }
 
     /** Oublie définitivement un planning en pause, sans le recréer sur l'appareil. */
@@ -2987,7 +3094,7 @@ class DeviceRepository @Inject constructor(
         if (inSlot.isNotEmpty()) {
             appPreferences.setNotifyResyncPending(device.id, true)
             val ids = inSlot.joinToString { (it.onJobId ?: it.cutoffScriptId).toString() }
-            logger.info(DiagnosticLogger.RPC, "Notifications ${device.id} : planning $ids en cours, réécrit au prochain lancement")
+            logger.info(DiagnosticLogger.RPC, "Notifications ${device.id} : planning $ids en cours ou au seuil non relu, réécrit au prochain lancement")
         }
         return when {
             !reachable -> NtfyResyncOutcome.UNREACHABLE
