@@ -45,6 +45,13 @@ data class Planning(
     val cutoffScriptId: Int? = null,
     val cutoffThresholdW: Int? = null,
     val marginMinutes: Int? = null,
+    /**
+     * Interrupteur « actif » du programme d'allumage sur l'appareil (`enable` de `Schedule`),
+     * que son interface web permet de couper. Faux = le créneau n'a pas lieu : le planning est
+     * affiché comme désactivé, jamais « en cours », jamais notifié, et reste désactivé quand
+     * Hestia le réécrit. Toujours vrai pour une simulation de présence (pas de programme).
+     */
+    val enabled: Boolean = true,
 ) {
     val startMinutes: Int get() = startHour * 60 + startMinute
     val endMinutes: Int get() = endHour * 60 + endMinute
@@ -81,6 +88,8 @@ fun Planning.isActiveNow(): Boolean = isActiveAt(LocalDateTime.now())
 
 /** Même règle que [isActiveNow], à un instant [now] fourni (testable, sans lire l'horloge). */
 fun Planning.isActiveAt(now: LocalDateTime): Boolean {
+    // Désactivé sur l'appareil : son créneau n'a pas lieu, il ne pilote donc jamais la prise.
+    if (!enabled) return false
     val date = this.date
     if (date != null) {
         val startAt = date.atTime(startHour, startMinute)

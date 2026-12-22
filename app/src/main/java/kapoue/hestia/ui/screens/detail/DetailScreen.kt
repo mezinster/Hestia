@@ -55,6 +55,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -846,7 +847,9 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
         Column(
             modifier = Modifier
                 .weight(1f)
-                .clickable(enabled = !planning.thresholdUnread, onClick = onEdit),
+                .clickable(enabled = !planning.thresholdUnread, onClick = onEdit)
+                // Désactivé sur l'appareil : estompé, et toujours dit en toutes lettres plus bas.
+                .alpha(if (planning.enabled) 1f else 0.6f),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -885,6 +888,13 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            if (!planning.enabled) {
+                Text(
+                    text = stringResource(R.string.planning_row_disabled_on_device),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (planning.thresholdUnread) {
                 Text(
                     text = stringResource(R.string.planning_row_threshold_unread),
@@ -893,7 +903,7 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
                 )
             }
         }
-        IconButton(onClick = onPause, enabled = !planning.thresholdUnread) {
+        IconButton(onClick = onPause, enabled = !planning.thresholdUnread && planning.enabled) {
             Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.planning_pause))
         }
         IconButton(onClick = onDelete) {

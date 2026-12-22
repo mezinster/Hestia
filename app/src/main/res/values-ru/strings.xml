@@ -466,6 +466,7 @@
     <string name="planning_script_limit_reached">На этом устройстве больше нет места для ещё одного скрипта отключения. Сохрани расписание без порога или удали расписание с порогом.</string>
     <string name="planning_error_threshold_unread">Порог отключения этого расписания не удалось прочитать с розетки, поэтому ничего не изменено. Открой этот экран снова, когда розетка ответит, и попробуй ещё раз.</string>
     <string name="planning_row_threshold_unread">Порог отключения ещё не прочитан: изменение и пауза пока недоступны.</string>
+    <string name="planning_row_disabled_on_device">Отключено на устройстве: это расписание не выполняется. Включи его снова в веб-интерфейсе устройства.</string>
     <string name="planning_delete">Удалить расписание</string>
     <string name="planning_delete_title">Удалить это расписание?</string>
     <string name="planning_delete_message">Расписание %1$s будет удалено с розетки.</string>

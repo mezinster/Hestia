@@ -4,6 +4,7 @@ import kapoue.hestia.data.rpc.model.ScheduleCall
 import kapoue.hestia.data.rpc.model.ScheduleJob
 import kapoue.hestia.data.rpc.model.ScriptEntry
 import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.isActiveAt
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -62,6 +63,20 @@ class PlanningWritesTest {
         assertTrue(Planning(8, 0, 10, 0, days, cutoffScriptId = 3).thresholdUnread)
         assertFalse(Planning(8, 0, 10, 0, days, cutoffScriptId = 3, cutoffThresholdW = 5).thresholdUnread)
         assertFalse(Planning(8, 0, 10, 0, days).thresholdUnread)
+    }
+
+    @Test fun `a planning disabled on the device is never active`() {
+        val days = (0..6).toSet()
+        val noon = LocalDateTime.of(2026, 12, 22, 9, 0)
+        assertTrue(Planning(8, 0, 10, 0, days, onJobId = 1).isActiveAt(noon))
+        assertFalse(Planning(8, 0, 10, 0, days, onJobId = 1, enabled = false).isActiveAt(noon))
+    }
+
+    @Test fun `a disabled threshold planning in its window is rewritten at once, not held back`() {
+        val days = (0..6).toSet()
+        val disabled = Planning(8, 0, 10, 0, days, onJobId = 1, cutoffScriptId = 3, cutoffThresholdW = 5, enabled = false)
+        val split = splitThresholdInSlot(listOf(disabled), LocalDateTime.of(2026, 12, 22, 9, 0))
+        assertEquals(listOf(disabled), split.rewriteNow)
     }
 
     @Test fun `a planning with an unread threshold is never rewritten by a resync`() {

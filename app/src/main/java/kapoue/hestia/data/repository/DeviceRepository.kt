@@ -1592,7 +1592,7 @@ class DeviceRepository @Inject constructor(
      * Un éventuel second appel `Script.Start` (job allumage) donne [Planning.cutoffScriptId].
      */
     private fun reconstructPlannings(jobs: List<ScheduleJob>, control: ChannelControl, channelId: Int): List<Planning> {
-        data class Ev(val jobId: Int, val minutes: Int, val on: Boolean, val days: Set<Int>, val date: LocalDate?, val scriptId: Int?)
+        data class Ev(val jobId: Int, val minutes: Int, val on: Boolean, val days: Set<Int>, val date: LocalDate?, val scriptId: Int?, val enable: Boolean)
         val events = jobs.mapNotNull { job ->
             val call = job.actionFor(control, channelId) ?: return@mapNotNull null
             val params = call.params ?: return@mapNotNull null
@@ -1600,7 +1600,7 @@ class DeviceRepository @Inject constructor(
             val parsed = ScheduleCodec.parse(job.timespec) ?: return@mapNotNull null
             val scriptCall = job.calls.firstOrNull { it.method == "Script.Start" || it.method == "Script.Stop" }
             val scriptId = scriptCall?.params?.get("id")?.jsonPrimitive?.intOrNull
-            Ev(job.id, parsed.hour * 60 + parsed.minute, on, parsed.days, parsed.date, scriptId)
+            Ev(job.id, parsed.hour * 60 + parsed.minute, on, parsed.days, parsed.date, scriptId, job.enable)
         }
         val ons = events.filter { it.on }.sortedBy { it.minutes }
         val offs = events.filterNot { it.on }.toMutableList()
@@ -1618,7 +1618,8 @@ class DeviceRepository @Inject constructor(
                 startHour = on.minutes / 60, startMinute = on.minutes % 60,
                 endHour = match.minutes / 60, endMinute = match.minutes % 60,
                 days = on.days, onJobId = on.jobId, offJobId = match.jobId, date = on.date,
-                cutoffScriptId = on.scriptId,
+                // L'allumage décide si le créneau a lieu : c'est son interrupteur qui fait foi.
+                cutoffScriptId = on.scriptId, enabled = on.enable,
             )
         }
         return plannings.sortedWith(planningDisplayOrder)
@@ -1764,6 +1765,8 @@ class DeviceRepository @Inject constructor(
         date: LocalDate?,
         cutoffThresholdW: Int?,
         scriptId: Int?,
+        /** Faux = programmes créés désactivés (réécriture d'un planning désactivé sur l'appareil). */
+        enabled: Boolean = true,
     ): Pair<Int, Int>? {
         val startMin = startHour * 60 + startMinute
         val endMin = endHour * 60 + endMinute
@@ -1787,10 +1790,12 @@ class DeviceRepository @Inject constructor(
             scriptId = scriptId,
             scriptCode = if (scriptId != null) "planEnd()" else null,
             ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
+            enable = enabled,
         ).getOrNull()?.id ?: return null
         val onId = rpcClient.scheduleCreate(
             ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
             ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
+            enable = enabled,
         ).getOrNull()?.id
         if (onId == null) {
             // Pas d'extinction orpheline si on peut encore la retirer ; sinon elle est inoffensive.
@@ -2099,7 +2104,12 @@ class DeviceRepository @Inject constructor(
             null
         }
 
-        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        // Un planning désactivé depuis l'interface web de l'appareil le reste après réécriture
+        // (modification, resynchronisation ntfy, mise à niveau) : Hestia ne le réactive jamais seul.
+        val keepEnabled = old.enabled
+        val jobs = createPlanningJobs(
+            ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId, enabled = keepEnabled,
+        )
         if (jobs == null) {
             // Un script réutilisé appartient encore à l'ancien planning, resté en place : on le garde.
             if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
@@ -2116,7 +2126,7 @@ class DeviceRepository @Inject constructor(
             old.offJobId?.let { rpcClient.scheduleDelete(ip, it) }
             if (reusedScriptId == null) old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
         }
-        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
+        if (keepEnabled) applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
         // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
         // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
         appPreferences.clearPlanningDisabledToday(device.id)
@@ -2207,6 +2217,12 @@ class DeviceRepository @Inject constructor(
         // coupure (voir Planning.thresholdUnread). L'écran ne propose pas la pause dans ce cas.
         if (planning.thresholdUnread) {
             logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : seuil de coupure non relu, pause refusée")
+            return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
+        }
+        // Désactivé sur l'appareil : le mémo de pause ne retient pas cet état, la reprise le
+        // recréerait actif. Il ne tourne déjà pas ; l'écran ne propose pas la pause.
+        if (!planning.enabled) {
+            logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : désactivé sur l'appareil, pause refusée")
             return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
         }
         val result = deletePlanningNow(device, planning)
