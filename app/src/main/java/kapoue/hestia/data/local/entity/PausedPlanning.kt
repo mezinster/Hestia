@@ -38,5 +38,7 @@ data class PausedPlanning(
     val cutoffThresholdW: Int? = null,
     /** Non nul = c'était une simulation de présence, marge en minutes (voir [Planning]). */
     val marginMinutes: Int? = null,
+    /** Semaine « A » ou « B » ([kapoue.hestia.domain.model.PlanningWeek]) retrouvée à la reprise ; null = toutes. */
+    val week: String? = null,
     val pausedAt: Long = System.currentTimeMillis(),
 )
