@@ -25,6 +25,8 @@ import kapoue.hestia.domain.model.CreatePlanningResult
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.shouldReloadCoverEvents
 import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.domain.model.WeekSwitchResult
 import kapoue.hestia.ui.common.UserMessage
 import kapoue.hestia.ui.common.toUserMessageOrNull
 import kapoue.hestia.ui.navigation.StackedRoutes
@@ -144,6 +146,44 @@ class DetailViewModel @Inject constructor(
     private val _plannings = MutableStateFlow<List<Planning>>(emptyList())
     val plannings: StateFlow<List<Planning>> = _plannings.asStateFlow()
 
+    /** Semaine A / B en cours du canal, relue sur l'appareil ; null = aucun planning de semaine. */
+    private val _currentWeek = MutableStateFlow<PlanningWeek?>(null)
+    val currentWeek: StateFlow<PlanningWeek?> = _currentWeek.asStateFlow()
+
+    /** Vrai si l'appareil n'a plus de place pour un planning (20 programmes, toutes sorties confondues). */
+    private val _deviceProgramsFull = MutableStateFlow(false)
+    val deviceProgramsFull: StateFlow<Boolean> = _deviceProgramsFull.asStateFlow()
+
+    /** Bascule de semaine en cours : le choix est grisé, un second appui est ignoré. */
+    private val _weekSwitching = MutableStateFlow(false)
+    val weekSwitching: StateFlow<Boolean> = _weekSwitching.asStateFlow()
+
+    private val _weekSwitchMessage = MutableStateFlow<UserMessage?>(null)
+    val weekSwitchMessage: StateFlow<UserMessage?> = _weekSwitchMessage.asStateFlow()
+
+    fun consumeWeekSwitchMessage() {
+        _weekSwitchMessage.value = null
+    }
+
+    /** Change la semaine en cours du canal (voir [DeviceRepository.switchWeek]), puis relit l'appareil. */
+    fun switchWeek(target: PlanningWeek) {
+        if (_weekSwitching.value) return
+        _weekSwitching.value = true
+        viewModelScope.launch {
+            val dev = repository.getDevice(deviceId)
+            if (dev != null) {
+                logger.info(DiagnosticLogger.UI, "Semaine ${dev.ipAddress}#${dev.switchId} → $target demandée")
+                when (repository.switchWeek(dev, target)) {
+                    WeekSwitchResult.Done -> Unit
+                    WeekSwitchResult.NotSwitched -> _weekSwitchMessage.value = UserMessage(R.string.planning_week_switch_failed)
+                    WeekSwitchResult.Incomplete -> _weekSwitchMessage.value = UserMessage(R.string.planning_week_switch_incomplete)
+                }
+                loadPlannings(dev)
+            }
+            _weekSwitching.value = false
+        }
+    }
+
     /** Minuteur du bouton physique, réellement déployé sur l'appareil (jamais stocké par Hestia). */
     private val _buttonTimerConfig = MutableStateFlow<DeviceRepository.ButtonTimerConfig?>(null)
     val buttonTimerConfig: StateFlow<DeviceRepository.ButtonTimerConfig?> = _buttonTimerConfig.asStateFlow()
@@ -222,11 +262,11 @@ class DetailViewModel @Inject constructor(
      */
     fun addPlanning(
         startHour: Int, startMinute: Int, endHour: Int, endMinute: Int, days: Set<Int>,
-        date: LocalDate? = null, cutoffThresholdW: Int? = null, marginMinutes: Int? = null,
+        date: LocalDate? = null, cutoffThresholdW: Int? = null, marginMinutes: Int? = null, week: PlanningWeek? = null,
     ) {
         viewModelScope.launch {
             val dev = repository.getDevice(deviceId) ?: return@launch
-            val result = repository.createPlanning(dev, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+            val result = repository.createPlanning(dev, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes, week)
             _addPlanningResult.value = result
             if (result is CreatePlanningResult.Success) loadPlannings(dev)
         }
@@ -235,11 +275,11 @@ class DetailViewModel @Inject constructor(
     /** Modifie un planning existant ; même canal de résultat que l'ajout. */
     fun updatePlanning(
         old: Planning, startHour: Int, startMinute: Int, endHour: Int, endMinute: Int, days: Set<Int>,
-        date: LocalDate? = null, cutoffThresholdW: Int? = null, marginMinutes: Int? = null,
+        date: LocalDate? = null, cutoffThresholdW: Int? = null, marginMinutes: Int? = null, week: PlanningWeek? = null,
     ) {
         viewModelScope.launch {
             val dev = repository.getDevice(deviceId) ?: return@launch
-            val result = repository.updatePlanning(dev, old, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+            val result = repository.updatePlanning(dev, old, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes, week)
             _addPlanningResult.value = result
             if (result is CreatePlanningResult.Success) loadPlannings(dev)
         }
@@ -489,7 +529,11 @@ class DetailViewModel @Inject constructor(
     }
 
     private suspend fun loadPlannings(dev: Device) {
-        repository.getPlannings(dev).getOrNull()?.let { _plannings.value = it }
+        repository.getPlanningState(dev).getOrNull()?.let { state ->
+            _plannings.value = state.plannings
+            _currentWeek.value = state.currentWeek
+            _deviceProgramsFull.value = state.deviceFull
+        }
     }
 
     private suspend fun loadButtonTimer(dev: Device) {
