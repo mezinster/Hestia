@@ -1031,6 +1031,7 @@ private fun createPlanningResultMessage(result: CreatePlanningResult): String? =
     )
     CreatePlanningResult.PastOnce -> stringResource(R.string.planning_error_past)
     CreatePlanningResult.LimitReached -> stringResource(R.string.planning_limit_reached)
+    CreatePlanningResult.DeviceProgramsFull -> stringResource(R.string.planning_device_full)
     CreatePlanningResult.ScriptLimitReached -> stringResource(R.string.planning_script_limit_reached)
     CreatePlanningResult.ThresholdUnread -> stringResource(R.string.planning_error_threshold_unread)
     CreatePlanningResult.Error -> stringResource(R.string.planning_error_generic)

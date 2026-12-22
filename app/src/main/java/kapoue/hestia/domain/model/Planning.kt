@@ -52,6 +52,12 @@ data class Planning(
      * Hestia le réécrit. Toujours vrai pour une simulation de présence (pas de programme).
      */
     val enabled: Boolean = true,
+    /**
+     * Semaine A ou B d'un planning précis récurrent, `null` = toutes les semaines (voir
+     * [PlanningWeek]). Relue sur l'appareil (clé KVS du canal), jamais stockée par Hestia. Un
+     * planning de la semaine qui n'est pas en cours a ses programmes désactivés : [enabled] faux.
+     */
+    val week: PlanningWeek? = null,
 ) {
     val startMinutes: Int get() = startHour * 60 + startMinute
     val endMinutes: Int get() = endHour * 60 + endMinute
@@ -143,6 +149,9 @@ sealed interface CreatePlanningResult {
 
     /** L'appareil n'a plus de place pour le script de coupure sur seuil de ce planning. */
     data object ScriptLimitReached : CreatePlanningResult
+
+    /** L'appareil a atteint ses 20 programmes, partagés par toutes ses sorties. */
+    data object DeviceProgramsFull : CreatePlanningResult
 
     /** Le seuil de coupure du planning à modifier n'a pas pu être relu : rien n'est écrit. */
     data object ThresholdUnread : CreatePlanningResult
