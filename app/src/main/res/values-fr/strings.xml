@@ -539,7 +539,7 @@
     <string name="backup_import_confirm_ok">Remplacer</string>
     <string name="backup_export_success">Configuration exportée.</string>
     <string name="backup_export_error">Échec de l\'export.</string>
-    <string name="backup_import_success">Configuration restaurée.</string>
+    <string name="backup_import_success">Configuration restaurée. Si vous utilisez ntfy, ressaisissez votre sujet dans les Réglages : il ne fait pas partie de l\'export.</string>
     <string name="backup_import_invalid">Fichier invalide ou incompatible.</string>
     <string name="backup_import_error">Échec de l\'import.</string>
 

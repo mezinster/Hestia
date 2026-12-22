@@ -72,20 +72,31 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
     private val _ntfyEnabled = MutableStateFlow(prefs.getBoolean(KEY_NTFY_ENABLED, false))
     val ntfyEnabled: StateFlow<Boolean> = _ntfyEnabled.asStateFlow()
 
-    fun setNtfyEnabled(enabled: Boolean) {
-        if (enabled != _ntfyEnabled.value) bumpNtfyGeneration()
+    /**
+     * Active ou coupe ntfy.
+     * @return vrai si le sujet réellement écrit sur les appareils a changé (voir
+     * [effectiveNtfyTopic]) : ils sont alors à réécrire. Activer sans sujet saisi ne change rien
+     * pour eux.
+     */
+    fun setNtfyEnabled(enabled: Boolean): Boolean {
+        val changed = effectiveNtfyTopic(enabled, _ntfyTopic.value) != effectiveNtfyTopic(_ntfyEnabled.value, _ntfyTopic.value)
+        if (changed) bumpNtfyGeneration()
         prefs.edit().putBoolean(KEY_NTFY_ENABLED, enabled).apply()
         _ntfyEnabled.value = enabled
+        return changed
     }
 
     /** Sujet ntfy, à traiter comme un mot de passe — stocké chiffré, jamais en clair. */
     private val _ntfyTopic = MutableStateFlow(securePrefs.getString(KEY_NTFY_TOPIC, null))
     val ntfyTopic: StateFlow<String?> = _ntfyTopic.asStateFlow()
 
-    fun setNtfyTopic(topic: String?) {
-        if (topic != _ntfyTopic.value) bumpNtfyGeneration()
+    /** @return vrai si le sujet réellement écrit sur les appareils a changé (voir [setNtfyEnabled]). */
+    fun setNtfyTopic(topic: String?): Boolean {
+        val changed = effectiveNtfyTopic(_ntfyEnabled.value, topic) != effectiveNtfyTopic(_ntfyEnabled.value, _ntfyTopic.value)
+        if (changed) bumpNtfyGeneration()
         securePrefs.edit().putString(KEY_NTFY_TOPIC, topic).apply()
         _ntfyTopic.value = topic
+        return changed
     }
 
     /**
@@ -99,6 +110,13 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
     }
 
     val ntfyGeneration: Int get() = prefs.getInt(KEY_NTFY_GEN, 0)
+
+    /**
+     * Vrai tant que ntfy n'a jamais été réglé sur cette installation : la génération ne bouge que
+     * quand le sujet réellement utilisé change ([effectiveNtfyTopic]), elle reste donc à 0 sur une
+     * installation neuve, réinstallée ou tout juste importée (l'export ne contient pas le sujet).
+     */
+    val ntfyNeverSet: Boolean get() = ntfyGeneration == 0
 
     private fun ntfySyncedMap(): Map<String, Int> =
         runCatching { json.decodeFromString<Map<String, Int>>(prefs.getString(KEY_NTFY_SYNCED, null) ?: "{}") }

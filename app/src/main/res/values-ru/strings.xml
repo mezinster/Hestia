@@ -522,7 +522,7 @@
     <string name="backup_import_confirm_ok">Заменить</string>
     <string name="backup_export_success">Конфигурация экспортирована.</string>
     <string name="backup_export_error">Не удалось экспортировать.</string>
-    <string name="backup_import_success">Конфигурация восстановлена.</string>
+    <string name="backup_import_success">Конфигурация восстановлена. Если ты используешь ntfy, введи тему заново в Настройках: она не входит в экспорт.</string>
     <string name="backup_import_invalid">Файл повреждён или несовместим.</string>
     <string name="backup_import_error">Не удалось импортировать.</string>
 

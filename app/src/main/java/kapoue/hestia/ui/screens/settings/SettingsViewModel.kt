@@ -110,20 +110,21 @@ class SettingsViewModel @Inject constructor(
      * (pas de tâche de fond pour rattraper ça tout seul, cf. principe du projet).
      */
     fun setNtfyEnabled(enabled: Boolean) {
-        appPreferences.setNtfyEnabled(enabled)
+        val changed = appPreferences.setNtfyEnabled(enabled)
         // ntfy remplace les notifications locales de programmation (les deux à la fois ferait
         // doublon) — d'où le log "Notifications de programmation désactivées" qui peut apparaître
         // ici sans action directe dessus, à tort pris pour un désaveu de ntfy lui-même (retour
         // David, 2026-09-17) : le motif explicite ci-dessous doit lever l'ambiguïté.
         if (enabled && notificationsEnabled.value) setNotificationsEnabled(false, reason = "remplacées par ntfy")
         logger.info(DiagnosticLogger.UI, "ntfy (notifications instantanées) ${if (enabled) "activé" else "désactivé"}")
-        resyncNtfy()
+        // Seulement si le sujet écrit sur les appareils change : activer avant d'avoir collé le
+        // sujet ne doit rien réécrire (voir effectiveNtfyTopic).
+        if (changed) resyncNtfy()
     }
 
-    /** Sujet ntfy ; vide = équivalent à non configuré. Resynchronise si ntfy est déjà actif. */
+    /** Sujet ntfy ; vide = équivalent à non configuré. Resynchronise si le sujet écrit sur les appareils change. */
     fun setNtfyTopic(topic: String) {
-        appPreferences.setNtfyTopic(topic.trim().ifBlank { null })
-        if (ntfyEnabled.value) resyncNtfy()
+        if (appPreferences.setNtfyTopic(topic.trim().ifBlank { null })) resyncNtfy()
     }
 
     private fun resyncNtfy() {

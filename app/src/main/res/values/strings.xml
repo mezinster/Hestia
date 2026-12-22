@@ -545,7 +545,7 @@
     <string name="backup_import_confirm_ok">Replace</string>
     <string name="backup_export_success">Configuration exported.</string>
     <string name="backup_export_error">Export failed.</string>
-    <string name="backup_import_success">Configuration restored.</string>
+    <string name="backup_import_success">Configuration restored. If you use ntfy, enter your topic again in Settings: it is not part of the export.</string>
     <string name="backup_import_invalid">Invalid or incompatible file.</string>
     <string name="backup_import_error">Import failed.</string>
 

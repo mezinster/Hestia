@@ -681,6 +681,25 @@ class DeviceRepository @Inject constructor(
     private fun ntfyTopic(): String? = if (appPreferences.ntfyEnabled.value) appPreferences.ntfyTopic.value else null
 
     /**
+     * Vrai si ntfy n'a **jamais** été réglé sur cette installation (voir
+     * [AppPreferences.ntfyNeverSet]) : neuve, réinstallée, ou tout juste importée — l'export ne
+     * contient pas le sujet ntfy, qui est un secret.
+     *
+     * Règle (2026-12-22) : une telle installation ne réécrit **rien** de ce qui touche ntfy sur
+     * les appareils de sa propre initiative — rattrapage au premier contact, choix des
+     * notifications, mise à niveau des textes, sujet du relais fumée. Elle laisse en place ce
+     * qu'une autre installation y a posé. Sans cette règle, un second téléphone (ou le même après
+     * un import) retirait sans prévenir les notifications des plannings et du minuteur de bouton,
+     * et effaçait le sujet du relais des alarmes fumée. Le premier vrai réglage (ntfy activé avec
+     * un sujet) fait passer la génération à 1, et la resynchronisation normale reprend la main.
+     *
+     * Limite connue : créer ou modifier soi-même un planning, un minuteur de bouton ou une
+     * présence depuis une telle installation les réécrit sans ntfy — d'où le rappel, à l'import,
+     * de ressaisir le sujet.
+     */
+    private fun ntfyNeverSetHere(): Boolean = appPreferences.ntfyNeverSet
+
+    /**
      * Déploie (ou met à jour) le script partagé qui notifie la fin naturelle d'un minuteur sans
      * coupure sur seuil — seul cas sans aucun script associé sinon. Best-effort, ne fait jamais
      * échouer l'appelant. Partagé par appareil (consolidation 2026-09-29, voir
@@ -2153,6 +2172,10 @@ class DeviceRepository @Inject constructor(
     suspend fun upgradeCutoffScriptsIfDue() {
         val stamp = "${LocalDate.now()}#${ChargeScriptGenerator.NOTIF_VERSION}.${ButtonTimerScriptGenerator.NOTIF_VERSION}"
         if (appPreferences.lastCutoffUpgradeStamp == stamp) return
+        // Ne porte que sur les notifications envoyées par la prise : sans ntfy réglé ici, la
+        // réécriture les retirerait (voir ntfyNeverSetHere). Journée non marquée : refait dès que
+        // ntfy sera réglé.
+        if (ntfyNeverSetHere()) return
         var complete = true
         val devices = getDevicesOnce().filter { it.supportsSwitch && !it.ipAddress.startsWith(DEMO_IP_PREFIX) }
         for (device in devices) {
@@ -2868,6 +2891,14 @@ class DeviceRepository @Inject constructor(
             appPreferences.setNotifyResyncPending(device.id, false)
             return@withLock false
         }
+        // ntfy jamais réglé ici : rien à écrire sur l'appareil, et surtout ne pas effacer les
+        // notifications qu'une autre installation y a posées. Le masque est en base ; il sera
+        // appliqué par la resynchronisation générale au premier vrai réglage de ntfy.
+        if (ntfyNeverSetHere()) {
+            appPreferences.setNotifyResyncPending(fresh.id, false)
+            logger.info(DiagnosticLogger.RPC, "Notifications ${fresh.id} : ntfy jamais réglé ici, appareil laissé tel quel")
+            return@withLock true
+        }
         val reason = when (resyncNtfyOutcome(fresh)) {
             NtfyResyncOutcome.DONE -> null
             NtfyResyncOutcome.UNREACHABLE -> "injoignable"
@@ -2895,6 +2926,14 @@ class DeviceRepository @Inject constructor(
      */
     private suspend fun resyncNtfyForDevice(device: Device): Boolean = ntfyResyncLocks.withLock(device.id) {
         val fresh = deviceDao.getById(device.id) ?: return@withLock true
+        // Installation neuve ou importée, ntfy jamais réglé : appareil laissé tel quel (voir
+        // ntfyNeverSetHere), compté à jour pour cette génération.
+        if (ntfyNeverSetHere()) {
+            if (!fresh.ipAddress.startsWith(DEMO_IP_PREFIX)) {
+                logger.info(DiagnosticLogger.RPC, "ntfy @ ${fresh.ipAddress} : jamais réglé ici, appareil laissé tel quel")
+            }
+            return@withLock true
+        }
         val outcome = resyncNtfyOutcome(fresh)
         if (outcome == NtfyResyncOutcome.DONE) appPreferences.setNotifyResyncPending(fresh.id, false)
         outcome.countsAsSynced()
@@ -3135,13 +3174,26 @@ class DeviceRepository @Inject constructor(
             create.getOrNull()?.id ?: return if (create is RpcResult.RpcError) RelayDeploy.NoRoom else RelayDeploy.Failed
         }
 
-        if (existing == null || !existing.running) {
+        // ntfy jamais réglé ici (voir ntfyNeverSetHere) : un relais déjà posé garde le sujet
+        // qu'une autre installation y a mis — l'effacer couperait le relais des alarmes fumée
+        // vers le téléphone, sans aucun signe. Arrêté, il est relancé sur son propre code (qui
+        // contient ce sujet) au lieu d'être réécrit.
+        val keepTopic = existing != null && ntfyNeverSetHere()
+        if (existing == null || (!existing.running && !keepTopic)) {
             val code = SmokeRelayScriptGenerator.generate(topic, names, bodies)
             rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return RelayDeploy.Failed }
             rpcClient.scriptSetConfig(ip, scriptId, enable = true)
             rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return RelayDeploy.Failed }
         } else {
-            rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetTopic(topic))
+            if (!existing.running) {
+                rpcClient.scriptSetConfig(ip, scriptId, enable = true)
+                rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return RelayDeploy.Failed }
+            }
+            if (keepTopic) {
+                logger.info(DiagnosticLogger.RPC, "Relais fumée @ $ip : ntfy jamais réglé ici, sujet en place gardé")
+            } else {
+                rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetTopic(topic))
+            }
             rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetBodies(bodies))
             for (n in names) rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalUpsertName(n.mac, n.name))
         }
