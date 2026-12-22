@@ -22,7 +22,8 @@ data class BackupFile(
     val formatVersion: Int,
     val appVersion: String,
     val exportedAt: String,
-    val devices: List<DeviceBackup> = emptyList(),
+    /** `null` = champ absent du fichier : refusé à l'import (voir [validateBackup]). */
+    val devices: List<DeviceBackup>? = null,
     val preferences: PreferencesBackup = PreferencesBackup(),
 )
 

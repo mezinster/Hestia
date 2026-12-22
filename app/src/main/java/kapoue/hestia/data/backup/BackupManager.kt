@@ -65,12 +65,17 @@ class BackupManager @Inject constructor(
             return@withContext ImportResult.InvalidFormat
         }
 
+        // Tout le fichier est contrôlé avant la moindre écriture (voir validateBackup).
+        validateBackup(backup.devices)?.let { problem ->
+            logger.warn(DiagnosticLogger.DB, "Import refusé : $problem")
+            return@withContext ImportResult.InvalidFormat
+        }
+        val entities = backup.devices.orEmpty().map { it.toEntity() }
+
         runCatching {
-            // Remplacement intégral.
-            deviceDao.deleteAll()
-            for (deviceBackup in backup.devices) {
-                deviceDao.insert(deviceBackup.toEntity())
-            }
+            // Remplacement intégral, en une seule transaction.
+            deviceDao.replaceAll(entities)
+            logger.info(DiagnosticLogger.DB, "Import : ${entities.size} appareil(s) restauré(s)")
             // Les épingles restaurées (ou disparues) remplacent aussitôt celles du registre.
             // Le registre relit lui-même la base, après l'écriture.
             if (!deviceAccessRegistry.reload()) {
@@ -78,7 +83,10 @@ class BackupManager @Inject constructor(
             }
         }.fold(
             onSuccess = { ImportResult.Success },
-            onFailure = { ImportResult.ReadError },
+            onFailure = {
+                logger.error(DiagnosticLogger.DB, "Import : écriture échouée, liste précédente conservée", it)
+                ImportResult.ReadError
+            },
         )
     }
 
