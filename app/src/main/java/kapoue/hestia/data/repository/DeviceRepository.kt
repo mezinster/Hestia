@@ -47,6 +47,11 @@ import kapoue.hestia.domain.model.CloudInfo
 import kapoue.hestia.domain.model.CreatePlanningResult
 import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.domain.model.PlanningState
+import kapoue.hestia.domain.model.SkipResult
+import kapoue.hestia.domain.model.canSkipNext
+import kapoue.hestia.domain.model.isOffWeek
+import kapoue.hestia.domain.model.nextSlot
+import kapoue.hestia.domain.model.resumeInstant
 import kapoue.hestia.domain.model.PlanningWeek
 import kapoue.hestia.domain.model.WeekSwitchResult
 import kapoue.hestia.domain.model.jobsEnabledAfterWrite
@@ -1560,7 +1565,9 @@ class DeviceRepository @Inject constructor(
                     }
                 }
                 currentWeek = weekPlan?.current
-                val all = reconstructPlannings(r.value.jobs, channelControlFor(device), device.switchId, weekPlan)
+                val all = healOverdueSkips(
+                    ip, attachSkips(reconstructPlannings(r.value.jobs, channelControlFor(device), device.switchId, weekPlan), r.value.jobs), currentWeek,
+                )
                 val (expired, active) = all.partition { it.isExpiredOnce() }
                 val toClean = expiredOnceGuard.claim(ip, expired) { "${it.onJobId}#${it.offJobId}" }
                 if (toClean.isNotEmpty()) {
@@ -1643,6 +1650,96 @@ class DeviceRepository @Inject constructor(
         }
     }
 
+    // --- « Passer la prochaine fois » ---
+
+    /**
+     * Un créneau passé dont l'heure de reprise est dépassée de plus de [SKIP_OVERDUE_MINUTES]
+     * minutes : le programme de reprise n'a pas tourné (appareil débranché à ce moment-là). Sans
+     * rattrapage, le planning resterait désactivé jusqu'à la même date l'an prochain. Il est
+     * réactivé ici, à l'occasion de la lecture (aucune tâche de fond), et le programme de reprise
+     * retiré. Un planning de la semaine qui n'est pas en cours reste désactivé.
+     */
+    private suspend fun healOverdueSkips(ip: String, plannings: List<Planning>, currentWeek: PlanningWeek?): List<Planning> {
+        val limit = LocalDateTime.now().minusMinutes(SKIP_OVERDUE_MINUTES)
+        return plannings.map { p ->
+            val skip = p.skip?.takeIf { it.resumeAt.isBefore(limit) } ?: return@map p
+            val enable = !p.isOffWeek(currentWeek)
+            val done = !enable || setPlanningJobsEnabled(ip, p, true)
+            if (done) rpcClient.scheduleDelete(ip, skip.jobId)
+            logger.info(DiagnosticLogger.RPC, "Créneau passé @ $ip : reprise du ${skip.resumeAt} manquée, planning ${p.onJobId} ${if (done) "réactivé" else "à réactiver"}")
+            if (done) p.copy(enabled = enable, skip = null) else p
+        }
+    }
+
+    /** Active ou désactive les deux programmes de [planning], l'extinction d'abord ; faux si l'un des deux échoue. */
+    private suspend fun setPlanningJobsEnabled(ip: String, planning: Planning, enable: Boolean): Boolean =
+        listOfNotNull(planning.offJobId, planning.onJobId).all { rpcClient.scheduleSetEnable(ip, it, enable) is RpcResult.Success }
+
+    /**
+     * Pose le programme de reprise : à [at], réactiver [reEnable] puis se supprimer. En deux
+     * temps, car son propre numéro n'est connu qu'une fois créé. Retiré s'il ne peut pas être
+     * complété : un programme de reprise qui ne se supprime pas se rejouerait chaque année.
+     * @return son numéro, ou null si rien n'est resté sur l'appareil.
+     */
+    private suspend fun createResumeJob(ip: String, at: LocalDateTime, reEnable: List<Int>): Int? {
+        val timespec = ScheduleCodec.timespecOnce(at.hour, at.minute, at.toLocalDate())
+        val id = rpcClient.scheduleCreateCalls(ip, timespec, resumeCalls(reEnable, selfId = null)).getOrNull()?.id ?: return null
+        if (rpcClient.scheduleSetCalls(ip, id, resumeCalls(reEnable, selfId = id)) !is RpcResult.Success) {
+            rpcClient.scheduleDelete(ip, id)
+            return null
+        }
+        return id
+    }
+
+    /**
+     * « Passer la prochaine fois » : le prochain créneau de [planning] n'a pas lieu, puis le
+     * planning reprend tout seul. Entièrement sur l'appareil : ses deux programmes sont
+     * désactivés, et un programme de reprise daté (fin du créneau + 1 min) les réactive puis se
+     * supprime. L'appli peut être fermée entre-temps.
+     *
+     * Le programme de reprise est posé **d'abord** : si la suite échoue, il reste au pire un
+     * programme qui réactive ce qui l'est déjà. L'ordre inverse pourrait laisser un planning
+     * désactivé sans rien pour le réactiver.
+     */
+    suspend fun skipNextSlot(device: Device, planning: Planning): SkipResult = planningWrite {
+        val state = (getPlanningState(device) as? RpcResult.Success)?.value ?: return@planningWrite SkipResult.Failed
+        // Relu sur l'appareil : l'écran peut dater de plusieurs secondes.
+        val fresh = state.plannings.firstOrNull { !it.isPresence && it.onJobId == planning.onJobId && it.offJobId == planning.offJobId }
+            ?: return@planningWrite SkipResult.NotApplicable
+        val now = LocalDateTime.now()
+        if (!fresh.canSkipNext(now)) return@planningWrite SkipResult.NotApplicable
+        val slot = fresh.nextSlot(now) ?: return@planningWrite SkipResult.NotApplicable
+        if (state.freeJobs < 1) return@planningWrite SkipResult.DeviceFull
+        val ip = currentIp(device)
+        val jobs = listOfNotNull(fresh.offJobId, fresh.onJobId)
+        val resumeId = createResumeJob(ip, resumeInstant(slot), jobs) ?: return@planningWrite SkipResult.Failed
+        if (!setPlanningJobsEnabled(ip, fresh, false)) {
+            setPlanningJobsEnabled(ip, fresh, true)
+            rpcClient.scheduleDelete(ip, resumeId)
+            return@planningWrite SkipResult.Failed
+        }
+        logger.info(DiagnosticLogger.RPC, "Créneau du ${slot.start} passé @ $ip#${device.switchId} (planning ${fresh.onJobId}, reprise n° $resumeId)")
+        SkipResult.Done
+    }
+
+    /** Annule un saut : le planning est réactivé tout de suite, son programme de reprise retiré. */
+    suspend fun cancelSkip(device: Device, planning: Planning): RpcResult<Unit> = planningWrite {
+        val skip = planning.skip ?: return@planningWrite RpcResult.Success(Unit)
+        val state = when (val r = getPlanningState(device)) {
+            is RpcResult.Success -> r.value
+            is RpcResult.RpcError -> return@planningWrite r
+            is RpcResult.Failure -> return@planningWrite r
+        }
+        val ip = currentIp(device)
+        // Un planning de la semaine qui n'est pas en cours ne doit pas être réactivé pour autant.
+        if (!planning.isOffWeek(state.currentWeek) && !setPlanningJobsEnabled(ip, planning, true)) {
+            return@planningWrite RpcResult.Failure(RpcFailure.UNREACHABLE)
+        }
+        rpcClient.scheduleDelete(ip, skip.jobId)
+        logger.info(DiagnosticLogger.RPC, "Saut annulé @ $ip#${device.switchId} (planning ${planning.onJobId})")
+        RpcResult.Success(Unit)
+    }
+
     /**
      * Change la semaine A / B en cours du canal : les programmes de la semaine quittée sont
      * désactivés, ceux de [target] activés, puis la clé de l'appareil notée. Tout se passe sur
@@ -1664,6 +1761,11 @@ class DeviceRepository @Inject constructor(
         val effects = weekSwitchEffects(state.plannings, target, LocalDateTime.now())
         logger.info(DiagnosticLogger.RPC, "Semaine ${device.ipAddress}#${device.switchId} : $from → $target")
 
+        // Sauts des plannings de semaine retirés d'abord : leur programme de reprise réactiverait
+        // plus tard un planning de la semaine quittée. La bascule décide seule de qui est actif.
+        for (skip in state.plannings.filter { it.week != null }.mapNotNull { it.skip }) {
+            if (rpcClient.scheduleDelete(ip, skip.jobId) !is RpcResult.Success) return@planningWrite WeekSwitchResult.NotSwitched
+        }
         if (effects.stops != null && setChannelAt(ip, device, on = false) !is RpcResult.Success) {
             return@planningWrite WeekSwitchResult.NotSwitched
         }
@@ -2299,7 +2401,15 @@ class DeviceRepository @Inject constructor(
 
         // Un planning désactivé depuis l'interface web de l'appareil le reste après réécriture
         // (modification, resynchronisation ntfy, mise à niveau) : Hestia ne le réactive jamais seul.
-        val keepEnabled = jobsEnabledAfterWrite(week, state.currentWeek, previous = old.takeUnless { it.isPresence })
+        // Créneau passé (« Passer la prochaine fois ») : gardé si le planning est réécrit à
+        // l'identique (resynchronisation ntfy, mise à niveau) et que la reprise est encore à venir ;
+        // abandonné dès que ses heures, ses jours ou sa semaine changent — le créneau sauté n'est
+        // plus le même. Abandonné, le planning redevient actif.
+        val sameTiming = marginMinutes == null && date == null && old.date == null && days == old.days && week == old.week &&
+            startHour == old.startHour && startMinute == old.startMinute && endHour == old.endHour && endMinute == old.endMinute
+        val keptSkip = old.skip?.takeIf { sameTiming && it.resumeAt.isAfter(LocalDateTime.now()) }
+        val previous = old.takeUnless { it.isPresence }?.let { if (it.skip != null && keptSkip == null) it.copy(enabled = true) else it }
+        val keepEnabled = jobsEnabledAfterWrite(week, state.currentWeek, previous = previous)
         // Réécriture sur place : les deux programmes sont d'abord relus tels quels, pour pouvoir
         // les remettre à l'identique. Sans cette copie, on ne commence pas.
         val originals = if (inPlace) {
@@ -2337,6 +2447,17 @@ class DeviceRepository @Inject constructor(
                 if (inPlace) restoreOriginals() else newIds.forEach { rpcClient.scheduleDelete(ip, it) }
                 if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
                 return CreatePlanningResult.Error
+            }
+        }
+        // Programme de reprise de l'ancien planning : il vise ses anciens numéros. Sur place, ils
+        // n'ont pas changé et il reste valable s'il est gardé ; sinon il est retiré, et reposé sur
+        // les nouveaux numéros quand le saut est gardé. S'il ne peut pas être reposé, le planning
+        // est réactivé plutôt que laissé désactivé sans rien pour le réveiller.
+        old.skip?.let { oldSkip ->
+            if (!(inPlace && keptSkip != null)) rpcClient.scheduleDelete(ip, oldSkip.jobId)
+            if (!inPlace && keptSkip != null && createResumeJob(ip, keptSkip.resumeAt, listOf(jobs.second, jobs.first)) == null) {
+                listOf(jobs.second, jobs.first).forEach { rpcClient.scheduleSetEnable(ip, it, true) }
+                logger.warn(DiagnosticLogger.RPC, "Planning ${jobs.first} (${device.name}) : saut non reposé après réécriture, planning réactivé")
             }
         }
         // Nouveaux programmes en place : retirer l'ancienne réalisation.
@@ -2421,6 +2542,8 @@ class DeviceRepository @Inject constructor(
         first.errorOrNull()?.let { return it }
         rpcClient.scheduleDelete(ip, offJobId).errorOrNull()?.let { return it }
         planning.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
+        // Son programme de reprise n'a plus rien à réactiver.
+        planning.skip?.let { rpcClient.scheduleDelete(ip, it.jobId) }
         // Ses numéros quittent la clé des semaines (qui disparaît avec le dernier planning de
         // semaine). Best-effort : la prochaine lecture le refait si besoin (voir readWeekPlan).
         if (planning.week != null) rewriteWeekKey(ip, device.switchId) { it }
@@ -2453,7 +2576,7 @@ class DeviceRepository @Inject constructor(
         // recréerait actif. Il ne tourne déjà pas ; l'écran ne propose pas la pause.
         // Un planning de semaine désactivé est le plus souvent celui de l'autre semaine, état
         // normal : il se met en pause et retrouve sa semaine à la reprise.
-        if (!planning.enabled && planning.week == null) {
+        if (!planning.enabled && planning.week == null && planning.skip == null) {
             logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : désactivé sur l'appareil, pause refusée")
             return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
         }
@@ -3964,6 +4087,9 @@ class DeviceRepository @Inject constructor(
         const val DEMO_IP_PREFIX = "203.0.113." // RFC 5737 TEST-NET-3, jamais routable
         // Chaque planning = 2 programmes cron ; la prise en tient ~20, on plafonne à 10 plannings.
         const val MAX_PLANNINGS = 10
+
+        /** Retard au-delà duquel une reprise de créneau passé est considérée comme manquée. */
+        const val SKIP_OVERDUE_MINUTES = 5L
         const val DEFAULT_BUTTON_TIMER_SEC = 1800
         /** Grâce avant surveillance en mode « sans limite de durée » (voir [ChargeScriptGenerator]). */
         const val UNLIMITED_CHARGE_GRACE_SEC = 15 * 60

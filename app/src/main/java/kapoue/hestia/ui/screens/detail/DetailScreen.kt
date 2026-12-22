@@ -24,6 +24,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Power
 import androidx.compose.material.icons.filled.Save
@@ -86,6 +88,8 @@ import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.Planning
 import kapoue.hestia.domain.model.PlanningWeek
 import kapoue.hestia.domain.model.isOffWeek
+import kapoue.hestia.domain.model.canSkipNext
+import kapoue.hestia.domain.model.nextSlot
 import kapoue.hestia.domain.model.weekSwitchEffects
 import kapoue.hestia.domain.model.isActiveNow
 import kapoue.hestia.ui.components.WeekSelector
@@ -138,6 +142,8 @@ fun DetailScreen(
     val weekSwitchMessage by viewModel.weekSwitchMessage.collectAsStateWithLifecycle()
     // Bascule de semaine qui allume ou éteint la prise : en attente de confirmation.
     var weekToConfirm by remember { mutableStateOf<PlanningWeek?>(null) }
+    // « Passer la prochaine fois » : planning en attente de confirmation (on y montre la date du créneau).
+    var planningToSkip by remember { mutableStateOf<Planning?>(null) }
     // Les autres bascules partent tout de suite.
     val requestWeek: (PlanningWeek) -> Unit = { target ->
         if (weekSwitchEffects(plannings, target, LocalDateTime.now()).changesOutput) weekToConfirm = target else viewModel.switchWeek(target)
@@ -328,6 +334,8 @@ fun DetailScreen(
                     weekSwitching = weekSwitching,
                     deviceFull = deviceProgramsFull,
                     onSwitchWeek = requestWeek,
+                    onSkip = { planningToSkip = it },
+                    onCancelSkip = { viewModel.cancelSkip(it) },
                     presenceDisabledToday = presenceDisabledToday,
                     planningDisabledToday = planningDisabledToday,
                     onEdit = { p ->
@@ -414,6 +422,8 @@ fun DetailScreen(
                     weekSwitching = weekSwitching,
                     deviceFull = deviceProgramsFull,
                     onSwitchWeek = requestWeek,
+                    onSkip = { planningToSkip = it },
+                    onCancelSkip = { viewModel.cancelSkip(it) },
                     presenceDisabledToday = presenceDisabledToday,
                     planningDisabledToday = planningDisabledToday,
                     onEdit = { p ->
@@ -495,6 +505,34 @@ fun DetailScreen(
         onPause = { viewModel.pauseCoverEvent(it) },
         onDeletePaused = { viewModel.deletePausedCoverEvent(it) },
     )
+
+    planningToSkip?.let { p ->
+        val slot = p.nextSlot(LocalDateTime.now())
+        if (slot == null) {
+            planningToSkip = null
+        } else {
+            AlertDialog(
+                onDismissRequest = { planningToSkip = null },
+                title = { Text(stringResource(R.string.planning_skip_title)) },
+                text = {
+                    Text(
+                        stringResource(
+                            R.string.planning_skip_message,
+                            "${dayLabelFull(slot.start.dayOfWeek.value % 7)} ${formatDate(slot.start.toLocalDate())}",
+                            formatTimeRange(p.startHour, p.startMinute, p.endHour, p.endMinute),
+                        ),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.skipNext(p)
+                        planningToSkip = null
+                    }) { Text(stringResource(R.string.planning_skip_confirm)) }
+                },
+                dismissButton = { TextButton(onClick = { planningToSkip = null }) { Text(stringResource(R.string.action_cancel)) } },
+            )
+        }
+    }
 
     weekToConfirm?.let { target ->
         WeekSwitchConfirmDialog(
@@ -817,6 +855,8 @@ private fun PlanningSection(
     weekSwitching: Boolean,
     deviceFull: Boolean,
     onSwitchWeek: (PlanningWeek) -> Unit,
+    onSkip: (Planning) -> Unit,
+    onCancelSkip: (Planning) -> Unit,
     presenceDisabledToday: Boolean,
     planningDisabledToday: Boolean,
     onEdit: (Planning) -> Unit,
@@ -854,6 +894,8 @@ private fun PlanningSection(
                     onEdit = { onEdit(p) },
                     onDelete = { onDelete(p) },
                     onPause = { onPause(p) },
+                    onSkip = { onSkip(p) },
+                    onCancelSkip = { onCancelSkip(p) },
                 )
             }
         }
@@ -894,7 +936,10 @@ private fun PlanningRow(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onPause: () -> Unit,
+    onSkip: () -> Unit,
+    onCancelSkip: () -> Unit,
 ) {
+    val skip = planning.skip
     // Planning de la semaine qui n'est pas en cours : désactivé, et c'est normal — dit autrement
     // qu'un planning coupé à la main depuis l'interface web de l'appareil.
     val offWeek = planning.isOffWeek(currentWeek)
@@ -962,7 +1007,18 @@ private fun PlanningRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (!planning.enabled && !offWeek) {
+            if (skip != null) {
+                // Créneau passé : dit en toutes lettres, avec le jour où le planning reprend.
+                Text(
+                    text = stringResource(
+                        R.string.planning_row_skipped,
+                        "${dayLabelFull(skip.resumeAt.dayOfWeek.value % 7)} ${formatDate(skip.resumeAt.toLocalDate())}",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (!planning.enabled && !offWeek && skip == null) {
                 Text(
                     text = stringResource(R.string.planning_row_disabled_on_device),
                     style = MaterialTheme.typography.bodySmall,
@@ -977,7 +1033,18 @@ private fun PlanningRow(
                 )
             }
         }
-        IconButton(onClick = onPause, enabled = !planning.thresholdUnread && (planning.enabled || offWeek)) {
+        // Passer la prochaine fois / annuler le saut : même emplacement, un seul des deux à la fois.
+        // Jamais pour un Unique ni une présence ; grisé pendant le créneau lui-même (voir canSkipNext).
+        if (skip != null) {
+            IconButton(onClick = onCancelSkip) {
+                Icon(Icons.Filled.Replay, contentDescription = stringResource(R.string.planning_skip_cancel))
+            }
+        } else if (!planning.once && !planning.isPresence) {
+            IconButton(onClick = onSkip, enabled = planning.canSkipNext(LocalDateTime.now())) {
+                Icon(Icons.Filled.SkipNext, contentDescription = stringResource(R.string.planning_skip_next))
+            }
+        }
+        IconButton(onClick = onPause, enabled = !planning.thresholdUnread && (planning.enabled || offWeek || skip != null)) {
             Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.planning_pause))
         }
         IconButton(onClick = onDelete) {

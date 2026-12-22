@@ -578,6 +578,34 @@ class ShellyRpcClient @Inject constructor(
         }
 
     /**
+     * Crée un programme à partir d'appels déjà construits — pour ceux qui ne commandent aucun
+     * canal, comme le programme de reprise d'un créneau passé (voir `resumeCalls`).
+     */
+    suspend fun scheduleCreateCalls(ip: String, timespec: String, calls: List<ScheduleCall>): RpcResult<ScheduleCreateResult> =
+        call(
+            ip,
+            "Schedule.Create",
+            buildJsonObject {
+                put("enable", true)
+                put("timespec", timespec)
+                put(
+                    "calls",
+                    buildJsonArray {
+                        calls.forEach { c ->
+                            add(
+                                buildJsonObject {
+                                    put("method", c.method)
+                                    c.params?.let { put("params", it) }
+                                },
+                            )
+                        }
+                    },
+                )
+            },
+            ScheduleCreateResult.serializer(),
+        )
+
+    /**
      * Remplace les appels du programme [id] par [calls] (même forme que dans `Schedule.List`),
      * sans toucher à son heure — sert à compléter l'extinction d'un planning Unique par la
      * suppression de ses deux programmes (voir `DeviceRepository.makeOnceSelfCleaning`).

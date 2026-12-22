@@ -480,6 +480,15 @@
     <string name="planning_week_switch_confirm">Переключить</string>
     <string name="planning_week_switch_failed">Неделя не изменена: розетка не ответила. Попробуй ещё раз.</string>
     <string name="planning_week_switch_incomplete">Смена была прервана, и отменить её полностью не удалось. Проверь расписания этой розетки и включена ли она.</string>
+    <string name="planning_skip_next">Пропустить следующий раз</string>
+    <string name="planning_skip_cancel">Отменить пропуск</string>
+    <string name="planning_skip_title">Пропустить следующий раз?</string>
+    <string name="planning_skip_message">Интервал %2$s (%1$s) не будет выполнен. Затем расписание возобновится само, даже если приложение закрыто.</string>
+    <string name="planning_skip_confirm">Пропустить</string>
+    <string name="planning_row_skipped">Следующий интервал пропущен · возобновится: %1$s</string>
+    <string name="planning_skip_not_applicable">Пропускать нечего: это расписание выполняется, отключено или уже пропущено.</string>
+    <string name="planning_skip_device_full">Для пропуска нужна одна свободная программа, а устройство заполнено (20 программ). Сначала удали одно расписание.</string>
+    <string name="planning_skip_failed">Ничего не изменено: розетка не ответила. Попробуй ещё раз.</string>
     <string name="planning_script_limit_reached">На этом устройстве больше нет места для ещё одного скрипта отключения. Сохрани расписание без порога или удали расписание с порогом.</string>
     <string name="planning_error_threshold_unread">Порог отключения этого расписания не удалось прочитать с розетки, поэтому ничего не изменено. Открой этот экран снова, когда розетка ответит, и попробуй ещё раз.</string>
     <string name="planning_row_threshold_unread">Порог отключения ещё не прочитан: изменение и пауза пока недоступны.</string>

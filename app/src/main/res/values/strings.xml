@@ -501,6 +501,15 @@
     <string name="planning_week_switch_confirm">Switch</string>
     <string name="planning_week_switch_failed">The week was not changed: the outlet didn\'t answer. Try again.</string>
     <string name="planning_week_switch_incomplete">The switch was interrupted and could not be fully undone. Check this outlet\'s plannings and whether it is on.</string>
+    <string name="planning_skip_next">Skip next time</string>
+    <string name="planning_skip_cancel">Cancel the skip</string>
+    <string name="planning_skip_title">Skip next time?</string>
+    <string name="planning_skip_message">The %2$s window of %1$s will not run. The planning then resumes by itself, even with the app closed.</string>
+    <string name="planning_skip_confirm">Skip</string>
+    <string name="planning_row_skipped">Next window skipped · resumes %1$s</string>
+    <string name="planning_skip_not_applicable">Nothing to skip: this planning is running, disabled or already skipped.</string>
+    <string name="planning_skip_device_full">Skipping needs one free program and this device is full (20 programs). Delete a planning first.</string>
+    <string name="planning_skip_failed">Nothing was changed: the outlet didn\'t answer. Try again.</string>
     <string name="planning_script_limit_reached">This device has no room left for another cut-off script. Save the planning without a threshold, or delete a planning that has one.</string>
     <string name="planning_error_threshold_unread">The cut-off threshold of this planning could not be read from the outlet, so nothing was changed. Reopen this screen once the outlet responds, then try again.</string>
     <string name="planning_row_threshold_unread">Cut-off threshold not read yet: editing and pausing are unavailable for now.</string>
