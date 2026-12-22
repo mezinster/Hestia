@@ -7,6 +7,7 @@ import kapoue.hestia.data.repository.SensorStatusResult
 import kapoue.hestia.data.rpc.RpcResult
 import kapoue.hestia.domain.model.CoverEvent
 import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.PlanningWeek
 
 /** État visuel d'un canal sur le Tableau. */
 sealed interface TileStatus {
@@ -124,6 +125,8 @@ data class TileUiState(
     val presence: PresenceInfo? = null,
     /** Plannings présents sur l'appareil ; la tuile affiche celui **en cours** s'il y en a un. */
     val plannings: List<Planning> = emptyList(),
+    /** Semaine A / B en cours du canal, relue avec ses plannings ; null = aucun planning de semaine. */
+    val currentWeek: PlanningWeek? = null,
     /**
      * Seuil surveillant actuellement ce canal, affiché à côté du décompte s'il y en a un, ou de
      * la durée du ON sinon. Deux sources fusionnées par

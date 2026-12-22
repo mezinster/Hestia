@@ -24,6 +24,8 @@ import kapoue.hestia.data.repository.DeviceStatusResult
 import kapoue.hestia.data.repository.LightRepository
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.domain.model.WeekSwitchResult
 import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.domain.model.isActiveNow
 import kotlinx.coroutines.Job
@@ -129,6 +131,41 @@ class DashboardViewModel @Inject constructor(
     /** Dernière lecture des plannings de chaque canal (ms), voir [planningReadGroups]. */
     private val planningsLoadedAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 
+    /**
+     * Semaine A / B en cours de chaque canal, relue avec ses plannings. Toujours écrite juste
+     * **avant** [plannings] : c'est l'émission de [plannings] qui recompose les tuiles, et elles
+     * lisent cette carte à ce moment-là.
+     */
+    private val currentWeeks = java.util.concurrent.ConcurrentHashMap<Long, PlanningWeek>()
+
+    /** Canaux dont la semaine est en train de changer : choix grisé, second appui ignoré. */
+    private val _weekSwitching = MutableStateFlow<Set<Long>>(emptySet())
+    val weekSwitching: StateFlow<Set<Long>> = _weekSwitching.asStateFlow()
+
+    /** Bascule de semaine ratée, à montrer une fois. */
+    private val _weekSwitchIssue = MutableStateFlow<WeekSwitchResult?>(null)
+    val weekSwitchIssue: StateFlow<WeekSwitchResult?> = _weekSwitchIssue.asStateFlow()
+
+    fun consumeWeekSwitchIssue() {
+        _weekSwitchIssue.value = null
+    }
+
+    /** Change la semaine en cours d'un canal depuis sa feuille rapide, puis relit ses plannings. */
+    fun switchWeek(device: Device, target: PlanningWeek) {
+        if (!_permissionUsable.value || device.id in _weekSwitching.value) return
+        _weekSwitching.value = _weekSwitching.value + device.id
+        viewModelScope.launch {
+            logger.info(DiagnosticLogger.UI, "Semaine ${device.ipAddress}#${device.switchId} → $target demandée (Tableau)")
+            val result = repository.switchWeek(device, target)
+            if (result != WeekSwitchResult.Done) _weekSwitchIssue.value = result
+            // Relevé forcé : plannings et état de la prise relus tout de suite. Le choix reste
+            // grisé jusque-là, pour ne pas montrer l'ancienne semaine entre-temps.
+            refresh(force = true)
+            refreshJob?.join()
+            _weekSwitching.value = _weekSwitching.value - device.id
+        }
+    }
+
     // Renseigné par la couche UI (qui seule connaît le Context) à chaque reprise d'écran.
     private val _permissionUsable = MutableStateFlow(true)
 
@@ -174,6 +211,7 @@ class DashboardViewModel @Inject constructor(
                         coverEvents = extras.coverEvents[device.id].orEmpty(),
                         presence = extras.presence[device.id],
                         plannings = extras.plannings[device.id].orEmpty(),
+                        currentWeek = currentWeeks[device.id],
                         pendingThresholdW = extras.pendingThresholds[device.id],
                         onSinceElapsed = extras.onSinceElapsed[device.id],
                         // Lecture locale pure (SharedPreferences), pas de RPC : recalculée à
@@ -331,12 +369,17 @@ class DashboardViewModel @Inject constructor(
                         members.mapNotNull { device ->
                             // Horodatage posé avant l'appel : un échec n'est pas réessayé à chaque relevé de 5 s.
                             planningsLoadedAt[device.id] = nowMs
-                            repository.getPlannings(device).getOrNull()?.let { device.id to it }
+                            repository.getPlanningState(device).getOrNull()?.let { state ->
+                                val week = state.currentWeek
+                                if (week != null) currentWeeks[device.id] = week else currentWeeks.remove(device.id)
+                                device.id to state.plannings
+                            }
                         }
                     }
                 }.awaitAll().flatten()
                 val planningIds = planningDevices.map { it.id }.toSet()
                 planningsLoadedAt.keys.retainAll(planningIds)
+                currentWeeks.keys.retainAll(planningIds)
                 plannings.value = plannings.value.filterKeys { it in planningIds } + freshPlannings
                 // Présence en cours déduite de la même liste, sans seconde lecture ; recalculée à
                 // chaque relevé (l'heure avance même quand la liste n'est pas relue). Scripts

@@ -85,10 +85,12 @@ import kapoue.hestia.domain.model.CreatePlanningResult
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.Planning
 import kapoue.hestia.domain.model.PlanningWeek
-import kapoue.hestia.domain.model.WeekSwitchEffects
 import kapoue.hestia.domain.model.isOffWeek
 import kapoue.hestia.domain.model.weekSwitchEffects
 import kapoue.hestia.domain.model.isActiveNow
+import kapoue.hestia.ui.components.WeekSelector
+import kapoue.hestia.ui.components.WeekSwitchConfirmDialog
+import kapoue.hestia.ui.components.weekLabel
 import kapoue.hestia.ui.components.StatusBadge
 import kapoue.hestia.ui.components.TimeWheelPicker
 import kapoue.hestia.ui.components.ValueWheelPicker
@@ -982,63 +984,6 @@ private fun PlanningRow(
             Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.planning_delete))
         }
     }
-}
-
-@androidx.annotation.StringRes
-private fun weekLabel(week: PlanningWeek): Int = if (week == PlanningWeek.A) R.string.planning_week_a else R.string.planning_week_b
-
-/**
- * Choix de la semaine en cours du canal. Le libellé dit toujours laquelle est en cours (jamais la
- * seule couleur de la puce) ; pendant une bascule les puces sont grisées et le texte le dit.
- */
-@Composable
-private fun WeekSelector(current: PlanningWeek, switching: Boolean, onSelect: (PlanningWeek) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            text = if (switching) {
-                stringResource(R.string.planning_week_switching)
-            } else {
-                stringResource(R.string.planning_week_in_use, stringResource(weekLabel(current)))
-            },
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PlanningWeek.entries.forEach { week ->
-                FilterChip(
-                    selected = week == current,
-                    enabled = !switching,
-                    onClick = { if (week != current) onSelect(week) },
-                    label = { Text(stringResource(weekLabel(week))) },
-                )
-            }
-        }
-    }
-}
-
-/** Confirmation d'une bascule de semaine qui allume ou éteint la prise tout de suite. */
-@Composable
-private fun WeekSwitchConfirmDialog(
-    target: PlanningWeek,
-    effects: WeekSwitchEffects,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.planning_week_switch_title, stringResource(weekLabel(target)))) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                effects.stops?.let {
-                    Text(stringResource(R.string.planning_week_switch_stops, formatTimeRange(it.startHour, it.startMinute, it.endHour, it.endMinute)))
-                }
-                effects.starts?.let {
-                    Text(stringResource(R.string.planning_week_switch_starts, formatTimeRange(it.startHour, it.startMinute, it.endHour, it.endMinute)))
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.planning_week_switch_confirm)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
-    )
 }
 
 /** Config identique à un [Planning], juste pour réutiliser [daysSummary] et le formatage horaire. */

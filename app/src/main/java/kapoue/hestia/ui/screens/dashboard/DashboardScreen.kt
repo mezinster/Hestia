@@ -60,6 +60,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kapoue.hestia.R
+import android.widget.Toast
+import java.time.LocalDateTime
+import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.domain.model.WeekSwitchResult
+import kapoue.hestia.domain.model.weekSwitchEffects
+import kapoue.hestia.ui.components.WeekSwitchConfirmDialog
 import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.core.util.formatTimeRange
 import kapoue.hestia.data.local.entity.Device
@@ -89,6 +95,10 @@ fun DashboardScreen(
     val accessIssues by viewModel.accessIssues.collectAsStateWithLifecycle()
     val smokeCutoffToReview by viewModel.smokeCutoffToReview.collectAsStateWithLifecycle()
     val timerStartIssue by viewModel.timerStartIssue.collectAsStateWithLifecycle()
+    val weekSwitching by viewModel.weekSwitching.collectAsStateWithLifecycle()
+    val weekSwitchIssue by viewModel.weekSwitchIssue.collectAsStateWithLifecycle()
+    // Bascule de semaine qui allume ou éteint la prise : en attente de confirmation (id du canal, semaine).
+    var weekToConfirm by remember { mutableStateOf<Pair<Long, PlanningWeek>?>(null) }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -326,6 +336,35 @@ fun DashboardScreen(
         }
     }
 
+    LaunchedEffect(weekSwitchIssue) {
+        val message = when (weekSwitchIssue) {
+            WeekSwitchResult.NotSwitched -> R.string.planning_week_switch_failed
+            WeekSwitchResult.Incomplete -> R.string.planning_week_switch_incomplete
+            else -> null
+        }
+        if (message != null) {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            viewModel.consumeWeekSwitchIssue()
+        }
+    }
+
+    weekToConfirm?.let { (deviceId, target) ->
+        val tile = uiState.tiles.firstOrNull { it.device.id == deviceId }
+        if (tile == null) {
+            weekToConfirm = null
+        } else {
+            WeekSwitchConfirmDialog(
+                target = target,
+                effects = weekSwitchEffects(tile.plannings, target, LocalDateTime.now()),
+                onConfirm = {
+                    viewModel.switchWeek(tile.device, target)
+                    weekToConfirm = null
+                },
+                onDismiss = { weekToConfirm = null },
+            )
+        }
+    }
+
     timerStartIssue?.let { issue ->
         TimerStartIssueDialog(issue, onDismiss = viewModel::consumeTimerStartIssue)
     }
@@ -367,6 +406,15 @@ fun DashboardScreen(
             ChannelQuickSheet(
                 tile = tile,
                 elapsedNow = elapsedNow,
+                weekSwitching = tile.device.id in weekSwitching,
+                onSwitchWeek = { target ->
+                    // Confirmation seulement si la bascule allume ou éteint la prise.
+                    if (weekSwitchEffects(tile.plannings, target, LocalDateTime.now()).changesOutput) {
+                        weekToConfirm = tile.device.id to target
+                    } else {
+                        viewModel.switchWeek(tile.device, target)
+                    }
+                },
                 onToggle = { turnOn ->
                     // Même règle que la tuile solo : présence active = le bouton coupe la
                     // simulation pour aujourd'hui, jamais un toggle à la place.
