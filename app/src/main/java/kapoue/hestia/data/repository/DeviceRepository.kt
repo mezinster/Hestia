@@ -66,6 +66,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -3035,8 +3037,19 @@ class DeviceRepository @Inject constructor(
         if (device.id in resyncSmokeRelayInternal()) appPreferences.markSmokeRelaySynced(device.id)
     }
 
-    /** @return les détecteurs réellement joints (webhooks reposés ou confirmés sans changement) — pas ceux restés injoignables. */
-    private suspend fun resyncSmokeRelayInternal(): Set<Long> {
+    /**
+     * Une seule resynchronisation du relais à la fois. Plusieurs déclencheurs la lancent chacun de
+     * leur côté (réglage ntfy, ajout d'un détecteur, appareil devenu protégé, rattrapage du
+     * Tableau) : menées de front, deux passes liraient la même liste de webhooks et en créeraient
+     * chacune — un webhook en double, donc une notification en double à la prochaine alarme. En
+     * file, chaque passe relit l'état laissé par la précédente et ne trouve plus rien à écrire.
+     */
+    private val smokeResyncLock = Mutex()
+
+    /** @return les détecteurs dont les webhooks sont, au retour, exactement ceux voulus — pas ceux restés injoignables ou à refaire. */
+    private suspend fun resyncSmokeRelayInternal(): Set<Long> = smokeResyncLock.withLock { resyncSmokeRelayLocked() }
+
+    private suspend fun resyncSmokeRelayLocked(): Set<Long> {
         // Jamais de relais à déployer sur des appareils démo, ni de détecteur démo à rebrancher.
         val all = getDevicesOnce().filterNot { it.ipAddress.startsWith(DEMO_IP_PREFIX) }
         val detectors = all.filter { it.type == DeviceType.SMOKE_DETECTOR }
@@ -3060,10 +3073,16 @@ class DeviceRepository @Inject constructor(
         if (excluded > 0) logger.info(DiagnosticLogger.RPC, "Relais : $excluded candidat(s) protégé(s) exclu(s)")
 
         val relayTargets = mutableListOf<Pair<String, Int>>()
+        val deployed = mutableListOf<RelayDeploy>()
         for (device in candidates) {
             if (relayTargets.size >= MAX_RELAY_TARGETS) break
-            deploySmokeRelay(device, topic, names, bodies)?.let { relayTargets += it }
+            val outcome = deploySmokeRelay(device, topic, names, bodies)
+            deployed += outcome
+            if (outcome is RelayDeploy.Ready) relayTargets += outcome.ip to outcome.scriptId
         }
+        // Aucun relais prêt mais un candidat n'a simplement pas répondu : la liste vide ne prouve
+        // rien, les webhooks en place sur les détecteurs ne sont pas retirés (voir keepWebhooksUntouched).
+        val keepIfNone = keepWebhooksUntouched(deployed)
         // Bandeau de couverture zéro (Lot 4c) : dernier résultat connu, pas recalculé à l'ouverture
         // de l'app — seulement à chaque resynchronisation réelle comme celle-ci.
         //
@@ -3084,7 +3103,7 @@ class DeviceRepository @Inject constructor(
 
         val reached = mutableSetOf<Long>()
         for (detector in detectors) {
-            if (pushSmokeWebhooks(detector, relayTargets)) reached += detector.id
+            if (pushSmokeWebhooks(detector, relayTargets, keepIfNone)) reached += detector.id
         }
         return reached
     }
@@ -3095,45 +3114,62 @@ class DeviceRepository @Inject constructor(
      * déploiement sinon — mais **jamais** si l'appareil est déjà saturé (3 scripts actifs, cf.
      * [MAX_ENABLED_SCRIPTS_PER_DEVICE]) sans que ce script y soit déjà : toujours évictable par un vrai
      * réglage métier, jamais l'inverse.
-     * @return (ip, id du script) si prêt à recevoir des appels, sinon `null` (injoignable ou saturé).
+     * @return [RelayDeploy.Ready] si prêt à recevoir des appels, [RelayDeploy.NoRoom] si saturé,
+     * [RelayDeploy.Failed] si injoignable ou si une écriture a échoué (à retenter).
      */
     private suspend fun deploySmokeRelay(
         device: Device,
         topic: String?,
         names: List<SmokeRelayScriptGenerator.DeviceName>,
         bodies: SmokeRelayScriptGenerator.Bodies,
-    ): Pair<String, Int>? {
+    ): RelayDeploy {
         val (ip, listResult) = withIp(device) { i -> rpcClient.scriptList(i) }
-        val scripts = listResult.getOrNull()?.scripts ?: return null
+        val scripts = listResult.getOrNull()?.scripts ?: return RelayDeploy.Failed
         val existing = scripts.firstOrNull { it.name == SmokeRelayScriptGenerator.SCRIPT_NAME }
-        if (existing == null && scripts.count { it.enable } >= MAX_ENABLED_SCRIPTS_PER_DEVICE) return null
+        if (existing == null && scripts.count { it.enable } >= MAX_ENABLED_SCRIPTS_PER_DEVICE) return RelayDeploy.NoRoom
 
         val scriptId = existing?.id ?: run {
             val create = rpcClient.scriptCreate(ip, SmokeRelayScriptGenerator.SCRIPT_NAME)
-            create.getOrNull()?.id ?: return null
+            // Refus net de l'appareil (plus de place pour un script) : rien à retenter. Sans
+            // réponse exploitable, c'est un aléa.
+            create.getOrNull()?.id ?: return if (create is RpcResult.RpcError) RelayDeploy.NoRoom else RelayDeploy.Failed
         }
 
         if (existing == null || !existing.running) {
             val code = SmokeRelayScriptGenerator.generate(topic, names, bodies)
-            rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return null }
+            rpcClient.scriptPutCode(ip, scriptId, code).errorOrNull()?.let { return RelayDeploy.Failed }
             rpcClient.scriptSetConfig(ip, scriptId, enable = true)
-            rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return null }
+            rpcClient.scriptStart(ip, scriptId).errorOrNull()?.let { return RelayDeploy.Failed }
         } else {
             rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetTopic(topic))
             rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalSetBodies(bodies))
             for (n in names) rpcClient.scriptEval(ip, scriptId, SmokeRelayScriptGenerator.evalUpsertName(n.mac, n.name))
         }
-        return ip to scriptId
+        return RelayDeploy.Ready(ip, scriptId)
     }
 
     /**
-     * Repose les 3 webhooks natifs (un par événement) sur [detector], visant [relayTargets] —
-     * repart de zéro à chaque resynchronisation (supprime d'abord tout webhook déjà posé par
-     * Hestia, reconnu par son nom). Ne fait rien si le détecteur est injoignable ou sans MAC en
-     * cache ([Device.cloudId], voir [getLocalSensorStatus]) : réessaiera à son prochain réveil.
+     * Met les 3 webhooks natifs (un par événement) de [detector] en accord avec [relayTargets].
+     * Ne fait rien si le détecteur est injoignable ou sans MAC en cache ([Device.cloudId], voir
+     * [getLocalSensorStatus]) : réessaiera à son prochain réveil.
+     *
+     * Jusqu'au 2026-12-22, les anciens webhooks étaient supprimés puis les nouveaux créés sans
+     * lire la réponse, et le détecteur compté « joint » quoi qu'il arrive. Un détecteur sur pile
+     * ne reste éveillé que quelques secondes : rendormi entre les deux, il se retrouvait sans
+     * aucun webhook, marqué à jour, et une alarme n'était plus relayée vers ntfy sans aucun
+     * signal. Désormais rien n'est retiré avant que son remplaçant soit en place
+     * ([planWebhookSync]), et tout échec laisse le détecteur « à refaire ».
+     *
+     * [keepIfNone] : aucun relais n'est prêt à cet instant, mais un candidat n'a simplement pas
+     * répondu — les webhooks en place ne sont alors pas retirés sur la foi de cette liste vide.
+     *
+     * @return vrai seulement si les webhooks du détecteur sont, au retour, exactement ceux voulus.
      */
-    /** @return vrai si [detector] a pu être joint (webhooks reposés, ou rien à faire) — faux s'il était injoignable. */
-    private suspend fun pushSmokeWebhooks(detector: Device, relayTargets: List<Pair<String, Int>>): Boolean {
+    private suspend fun pushSmokeWebhooks(
+        detector: Device,
+        relayTargets: List<Pair<String, Int>>,
+        keepIfNone: Boolean,
+    ): Boolean {
         val mac = detector.cloudId?.uppercase() ?: return false
         val (ip, listResult) = withIp(detector) { i -> rpcClient.webhookList(i) }
         val existing = listResult.getOrNull()?.hooks ?: return false
@@ -3141,18 +3177,37 @@ class DeviceRepository @Inject constructor(
         val cutoffTargets = existing.firstOrNull { it.name == SMOKE_CUTOFF_WEBHOOK_NAME }
             ?.urls.orEmpty().mapNotNull(::parseCutoffTargetUrl)
         updateReviewMark(detector, SmokeCutoffState.Configured(cutoffTargets))
-        for (hook in existing.filter { it.name == SMOKE_WEBHOOK_NAME }) {
-            rpcClient.webhookDelete(ip, hook.id)
+        if (relayTargets.isEmpty() && keepIfNone) {
+            logger.warn(DiagnosticLogger.RPC, "Détecteur $ip : aucun relais joignable à l'instant, webhooks laissés en place — à refaire")
+            return false
         }
-        if (relayTargets.isEmpty()) return true
-
-        for (event in SMOKE_WEBHOOK_EVENTS) {
-            val urls = relayTargets.map { (relayIp, scriptId) ->
-                relayHookUrl(relayIp, scriptId, event, mac)
-            }
-            rpcClient.webhookCreate(ip, cid = 0, event = event, name = SMOKE_WEBHOOK_NAME, urls = urls)
+        val plan = planWebhookSync(existing, SMOKE_WEBHOOK_NAME, SMOKE_WEBHOOK_EVENTS) { event ->
+            relayTargets.map { (relayIp, scriptId) -> relayHookUrl(relayIp, scriptId, event, mac) }
+        }
+        if (applyWebhookPlan(ip, SMOKE_WEBHOOK_NAME, plan) !is RpcResult.Success) {
+            logger.warn(DiagnosticLogger.RPC, "Détecteur $ip : webhooks du relais non posés en entier (rendormi ?) — à refaire au prochain réveil")
+            return false
         }
         return true
+    }
+
+    /**
+     * Mène [plan] sur le détecteur à [ip], dans l'ordre du contrat : toutes les créations, chacune
+     * vérifiée, puis seulement les suppressions, chacune vérifiée. S'arrête à la première erreur
+     * et la renvoie : l'appelant ne marque alors rien comme fait, et les anciens webhooks restent
+     * en service.
+     */
+    private suspend fun applyWebhookPlan(ip: String, name: String, plan: WebhookSyncPlan): RpcResult<Unit> {
+        if (plan.isNoOp) return RpcResult.Success(Unit)
+        for (hook in plan.create) {
+            rpcClient.webhookCreate(ip, cid = 0, event = hook.event, name = name, urls = hook.urls)
+                .errorOrNull()?.let { return it }
+        }
+        for (id in plan.deleteIds) {
+            rpcClient.webhookDelete(ip, id).errorOrNull()?.let { return it }
+        }
+        logger.info(DiagnosticLogger.RPC, "Webhooks $name sur $ip : ${plan.create.size} créé(s), ${plan.deleteIds.size} retiré(s)")
+        return RpcResult.Success(Unit)
     }
 
     // --- Coupure de prise en cas d'alarme (Lot 5, voir SMOKE-DETECTOR.md) ---
@@ -3216,9 +3271,9 @@ class DeviceRepository @Inject constructor(
     }
 
     /**
-     * Remplace la configuration de coupure sur [detector] par exactement [targets] — repart de
-     * zéro (supprime tout webhook `hestia_smoke_cutoff` existant, en recrée un par événement
-     * câblé si [targets] n'est pas vide). Le webhook natif appelle directement `Switch.Set` sur
+     * Remplace la configuration de coupure sur [detector] par exactement [targets] : le nouveau
+     * webhook est créé **avant** de retirer l'ancien (voir [planWebhookSync]), rien n'est écrit si
+     * la liste est déjà la bonne. Le webhook natif appelle directement `Switch.Set` sur
      * chaque prise visée, en GET (comme l'exemple officiel Shelly) — **autonome, sans app ni
      * script**, contrairement au relais ntfy du Lot 4 qui n'avait pas cette option.
      */
@@ -3230,21 +3285,15 @@ class DeviceRepository @Inject constructor(
         }
         val (ip, listResult) = withIp(detector) { i -> rpcClient.webhookList(i) }
         listResult.errorOrNull()?.let { return it }
-        // Erreur de suppression jamais vérifiée jusqu'ici (trouvé en revue de code avant
-        // publication, 2026-09-03) : si le détecteur se rendort entre la liste et la suppression,
-        // l'ancien webhook (avec l'ancienne liste de prises, dont celles qu'on vient de décocher)
-        // restait actif en plus du nouveau créé juste après — une prise décochée continuait d'être
-        // coupée à la prochaine alarme, sans que rien ne le signale.
-        for (hook in listResult.getOrNull()?.hooks.orEmpty().filter { it.name == SMOKE_CUTOFF_WEBHOOK_NAME }) {
-            rpcClient.webhookDelete(ip, hook.id).errorOrNull()?.let { return it }
-        }
-        if (targets.isEmpty()) return RpcResult.Success(dropped.size)
-
+        val existing = listResult.getOrNull()?.hooks.orEmpty()
+        // Création avant suppression (2026-12-22) : jusque-là l'ancien webhook était retiré
+        // d'abord — si le détecteur se rendormait juste après, il n'y avait plus de coupure du
+        // tout à la prochaine alarme. Les deux écritures restent vérifiées (2026-09-03) : une
+        // prise décochée ne peut pas rester coupée « en douce », l'erreur remonte à l'écran et la
+        // demande est à refaire.
         val urls = targets.map(::cutoffTargetUrl)
-        for (event in SMOKE_CUTOFF_EVENTS) {
-            rpcClient.webhookCreate(ip, cid = 0, event = event, name = SMOKE_CUTOFF_WEBHOOK_NAME, urls = urls)
-                .errorOrNull()?.let { return it }
-        }
+        val plan = planWebhookSync(existing, SMOKE_CUTOFF_WEBHOOK_NAME, SMOKE_CUTOFF_EVENTS) { urls }
+        applyWebhookPlan(ip, SMOKE_CUTOFF_WEBHOOK_NAME, plan).errorOrNull()?.let { return it }
         return RpcResult.Success(dropped.size)
     }
 
