@@ -276,6 +276,10 @@
          for another 55:10") — without it the two read glued together and imprecise, as if
          "55:10" were a clock time rather than a remaining duration (retour David, 2026-09-18). -->
     <string name="timer_countdown_connector">for another</string>
+    <string name="timer_start_issue_title">Not started as requested</string>
+    <string name="timer_start_not_started">The outlet didn\'t respond, so it was not switched on. Check that it is powered and on the same Wi-Fi network, then try again.</string>
+    <string name="timer_start_cutoff_switched_off">The automatic cut-off could not be set up on the outlet. It was switched back off rather than left on without a cut-off. Try again.</string>
+    <string name="timer_start_cutoff_still_on">The automatic cut-off could not be set up, and the outlet could not be switched back off. It is ON without any automatic cut-off: switch it off yourself.</string>
     <string name="state_idle">Off</string>
     <!-- Encore utilisé par le badge d'état de l'écran Détail (StatusBadge), qui n'a pas besoin
          de distinguer minuteur/présence/planning comme le faisait la tuile du Tableau. -->

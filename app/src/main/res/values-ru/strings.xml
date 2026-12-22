@@ -266,6 +266,10 @@
     <string name="state_active">Включено</string>
     <!-- Inséré entre le libellé d'état et le compte à rebours (« Включено ещё 55:10 »). -->
     <string name="timer_countdown_connector">ещё</string>
+    <string name="timer_start_issue_title">Запуск прошёл не так, как нужно</string>
+    <string name="timer_start_not_started">Розетка не ответила, поэтому не была включена. Проверь, что она подключена к питанию и находится в той же сети Wi-Fi, и попробуй ещё раз.</string>
+    <string name="timer_start_cutoff_switched_off">Не удалось установить автоматическое отключение на розетке. Она была выключена, чтобы не оставлять её включённой без отключения. Попробуй ещё раз.</string>
+    <string name="timer_start_cutoff_still_on">Не удалось установить автоматическое отключение, и выключить розетку тоже не удалось. Она ВКЛЮЧЕНА без автоматического отключения: выключи её вручную.</string>
     <string name="state_idle">Выключено</string>
     <string name="state_planned">По расписанию</string>
     <string name="state_presence">Присутствие</string>

@@ -45,6 +45,7 @@ import kapoue.hestia.data.rpc.model.SwitchStatusResult
 import kapoue.hestia.di.ApplicationScope
 import kapoue.hestia.domain.model.CloudInfo
 import kapoue.hestia.domain.model.CreatePlanningResult
+import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.FirmwareCheckResult
 import kapoue.hestia.domain.model.LedNightModeState
@@ -639,14 +640,34 @@ class DeviceRepository @Inject constructor(
      * ajouté seulement sur `startTimer`, laissant la prise éteinte après avoir coupé la présence.
      * [seconds] null = sans limite de durée. Les deux peuvent être absents : simple allumage, sans
      * aucune limite automatique, comme la bascule de la tuile.
+     *
+     * @return ce qui s'est réellement passé sur l'appareil — à montrer à l'utilisateur dès que ce
+     * n'est pas [TimerStartResult.Started] (voir [TimerStartResult]).
      */
-    suspend fun dispatchStartTimer(device: Device, seconds: Int?, thresholdW: Int?, detail: String?) {
-        when {
+    suspend fun dispatchStartTimer(device: Device, seconds: Int?, thresholdW: Int?, detail: String?): TimerStartResult {
+        val result = when {
             seconds == null && thresholdW != null -> startUnlimitedChargeTimer(device, thresholdW)
             seconds != null && thresholdW != null -> startChargeTimer(device, seconds, thresholdW, detail)
-            seconds != null -> startTimer(device, seconds, detail)
-            else -> userToggle(device, on = true)
+            seconds != null -> startedOrNot(startTimer(device, seconds, detail))
+            else -> startedOrNot(userToggle(device, on = true))
         }
+        if (result != TimerStartResult.Started) {
+            logger.warn(DiagnosticLogger.RPC, "Minuteur ${device.ipAddress}#${device.switchId} : $result")
+        }
+        return result
+    }
+
+    private fun startedOrNot(result: RpcResult<*>): TimerStartResult =
+        if (result is RpcResult.Success) TimerStartResult.Started else TimerStartResult.NotStarted
+
+    /**
+     * La prise vient d'être allumée mais sa coupure sur seuil n'a pas pu être installée : on la
+     * rééteint plutôt que de la laisser allumée sans la coupure demandée. Éteindre annule aussi
+     * un éventuel minuteur natif.
+     */
+    private suspend fun switchOffForMissingCutoff(ip: String, device: Device): TimerStartResult {
+        val off = rpcClient.setSwitch(ip, device.switchId, on = false)
+        return if (off is RpcResult.Success) TimerStartResult.CutoffMissingSwitchedOff else TimerStartResult.CutoffMissingStillOn
     }
 
     /**
@@ -751,10 +772,10 @@ class DeviceRepository @Inject constructor(
      * avant la fin si `apower` reste sous [thresholdW] pendant 60 s. Réservé aux prises qui
      * mesurent la puissance.
      */
-    suspend fun startChargeTimer(device: Device, seconds: Int, thresholdW: Int, detail: String?): RpcResult<Unit> {
+    suspend fun startChargeTimer(device: Device, seconds: Int, thresholdW: Int, detail: String?): TimerStartResult {
         // 1. Minuteur natif (durée max + compte à rebours).
         val (ip, set) = withIp(device) { i -> rpcClient.setSwitch(i, device.switchId, on = true, toggleAfterSec = seconds) }
-        set.errorOrNull()?.let { return it }
+        if (set !is RpcResult.Success) return TimerStartResult.NotStarted
 
         // 2. Ce canal dans le script superviseur de coupure — les autres canaux qu'il surveille
         // éventuellement déjà ne sont jamais touchés (voir upsertChargeSupervisorChannel).
@@ -764,10 +785,12 @@ class DeviceRepository @Inject constructor(
         val config = ChargeScriptGenerator.ChannelConfig(
             device.switchId, thresholdW, graceSec = 0, device.name, endBody, notifyCutoff = device.notifies(NotifyKind.CUTOFF),
         )
-        upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device)).errorOrNull()?.let { return it }
+        if (upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device)) !is RpcResult.Success) {
+            return switchOffForMissingCutoff(ip, device)
+        }
 
         rememberPendingTimer(device.id, seconds, detail, thresholdW = thresholdW)
-        return RpcResult.Success(Unit)
+        return TimerStartResult.Started
     }
 
     /**
@@ -779,16 +802,21 @@ class DeviceRepository @Inject constructor(
      * Pas de fin naturelle à notifier ici (pas de minuteur natif), donc [ChargeScriptGenerator.
      * ChannelConfig.endBody] vide.
      */
-    suspend fun startUnlimitedChargeTimer(device: Device, thresholdW: Int): RpcResult<Unit> {
+    suspend fun startUnlimitedChargeTimer(device: Device, thresholdW: Int): TimerStartResult {
         val (ip, set) = withIp(device) { i -> rpcClient.setSwitch(i, device.switchId, on = true) }
-        set.errorOrNull()?.let { return it }
+        if (set !is RpcResult.Success) return TimerStartResult.NotStarted
 
         cleanupLegacyChargeScripts(ip, device)
         val config = ChargeScriptGenerator.ChannelConfig(
             device.switchId, thresholdW, graceSec = UNLIMITED_CHARGE_GRACE_SEC, device.name, endBody = "",
             notifyCutoff = device.notifies(NotifyKind.CUTOFF),
         )
-        return upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device))
+        // Sans limite de durée, la coupure sur seuil est la seule chose qui éteindra la prise :
+        // si elle n'est pas en place, la prise resterait allumée pour toujours.
+        if (upsertChargeSupervisorChannel(ip, config, listOf(device) + siblingsSharingIp(device)) !is RpcResult.Success) {
+            return switchOffForMissingCutoff(ip, device)
+        }
+        return TimerStartResult.Started
     }
 
     /**

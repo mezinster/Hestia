@@ -24,6 +24,7 @@ import kapoue.hestia.data.repository.DeviceStatusResult
 import kapoue.hestia.data.repository.LightRepository
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.TimerStartResult
 import kapoue.hestia.domain.model.isActiveNow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -518,9 +519,24 @@ class DashboardViewModel @Inject constructor(
     fun startTimer(device: Device, seconds: Int?, label: String, thresholdW: Int? = null) {
         if (!_permissionUsable.value) return
         viewModelScope.launch {
-            repository.dispatchStartTimer(device, seconds, thresholdW, label)
+            reportTimerStart(repository.dispatchStartTimer(device, seconds, thresholdW, label))
             fetchOne(device)
         }
+    }
+
+    /**
+     * Allumage qui ne s'est pas passé comme demandé (voir [TimerStartResult]), à montrer dans un
+     * dialogue : le cas « restée allumée sans coupure » ne doit pas pouvoir passer inaperçu.
+     */
+    private val _timerStartIssue = MutableStateFlow<TimerStartResult?>(null)
+    val timerStartIssue: StateFlow<TimerStartResult?> = _timerStartIssue.asStateFlow()
+
+    fun consumeTimerStartIssue() {
+        _timerStartIssue.value = null
+    }
+
+    private fun reportTimerStart(result: TimerStartResult) {
+        if (result != TimerStartResult.Started) _timerStartIssue.value = result
     }
 
     /** Comme [startTimer], après avoir coupé la présence en cours (résolution du dialogue de conflit). */
@@ -528,7 +544,7 @@ class DashboardViewModel @Inject constructor(
         if (!_permissionUsable.value) return
         viewModelScope.launch {
             repository.stopPresence(device)
-            repository.dispatchStartTimer(device, seconds, thresholdW, label)
+            reportTimerStart(repository.dispatchStartTimer(device, seconds, thresholdW, label))
             fetchOne(device)
         }
     }
@@ -536,10 +552,24 @@ class DashboardViewModel @Inject constructor(
     private suspend fun applyToggle(device: Device, turnOn: Boolean) {
         // Éteindre reste toujours un Switch.Set direct, quel que soit ce qui a déclenché
         // l'allumage (bouton physique ou app) — jamais concerné par le minuteur bouton.
-        val result = if (turnOn) startRespectingButtonTimer(device) else repository.userToggle(device, false)
-        when (result) {
+        if (turnOn) {
+            when (val started = startRespectingButtonTimer(device)) {
+                TimerStartResult.Started -> {
+                    logger.info(DiagnosticLogger.RPC, "Bascule ${device.ipAddress}#${device.switchId} → true")
+                    fetchOne(device)
+                }
+                TimerStartResult.NotStarted -> setStatus(device.id, TileStatus.Offline)
+                // La prise a répondu : elle n'est pas hors ligne, c'est sa coupure qui manque.
+                else -> {
+                    reportTimerStart(started)
+                    fetchOne(device)
+                }
+            }
+            return
+        }
+        when (repository.userToggle(device, false)) {
             is RpcResult.Success -> {
-                logger.info(DiagnosticLogger.RPC, "Bascule ${device.ipAddress}#${device.switchId} → $turnOn")
+                logger.info(DiagnosticLogger.RPC, "Bascule ${device.ipAddress}#${device.switchId} → false")
                 fetchOne(device)
             }
             else -> setStatus(device.id, TileStatus.Offline)
@@ -555,20 +585,12 @@ class DashboardViewModel @Inject constructor(
      * pour un appui physique, seule la notification de fin en serait potentiellement affectée,
      * jamais l'action elle-même.
      */
-    private suspend fun startRespectingButtonTimer(device: Device): RpcResult<*> {
+    private suspend fun startRespectingButtonTimer(device: Device): TimerStartResult {
         val config = repository.getButtonTimerConfig(device)
-        if (!config.enabled) return repository.userToggle(device, true)
-        val detail = device.name
-        return when {
-            config.durationSeconds == null && config.thresholdW != null ->
-                repository.startUnlimitedChargeTimer(device, config.thresholdW)
-            config.durationSeconds != null && config.thresholdW != null ->
-                repository.startChargeTimer(device, config.durationSeconds, config.thresholdW, detail)
-            config.durationSeconds != null ->
-                repository.startTimer(device, config.durationSeconds, detail)
-            // Config incohérente (ni durée ni seuil) : ne devrait pas arriver, repli sûr.
-            else -> repository.userToggle(device, true)
-        }
+        // Config incohérente (activée, ni durée ni seuil) : ne devrait pas arriver, simple allumage.
+        val seconds = if (config.enabled) config.durationSeconds else null
+        val thresholdW = if (config.enabled) config.thresholdW else null
+        return repository.dispatchStartTimer(device, seconds, thresholdW, device.name)
     }
 
     /**

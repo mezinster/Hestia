@@ -270,6 +270,10 @@
          « Actif pour encore 55:10 ») — sans lui, les deux se lisaient collés et imprécis, comme
          si « 55:10 » était l'heure plutôt qu'une durée restante (retour David, 2026-09-18). -->
     <string name="timer_countdown_connector">pour encore</string>
+    <string name="timer_start_issue_title">Pas démarré comme demandé</string>
+    <string name="timer_start_not_started">La prise n\'a pas répondu : elle n\'a pas été allumée. Vérifie qu\'elle est alimentée et sur le même réseau Wi-Fi, puis réessaie.</string>
+    <string name="timer_start_cutoff_switched_off">La coupure automatique n\'a pas pu être installée sur la prise. Elle a été rééteinte plutôt que laissée allumée sans coupure. Réessaie.</string>
+    <string name="timer_start_cutoff_still_on">La coupure automatique n\'a pas pu être installée, et la prise n\'a pas pu être rééteinte. Elle est ALLUMÉE sans aucune coupure automatique : éteins-la toi-même.</string>
     <string name="state_idle">Éteint</string>
     <!-- Encore utilisé par le badge d'état de l'écran Détail (StatusBadge), qui n'a pas besoin
          de distinguer minuteur/présence/planning comme le faisait la tuile du Tableau. -->
