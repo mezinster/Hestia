@@ -1769,7 +1769,23 @@ class DeviceRepository @Inject constructor(
             rpcClient.scheduleDelete(ip, offId)
             return null
         }
+        if (date != null) makeOnceSelfCleaning(ip, onId, offId)
         return onId to offId
+    }
+
+    /**
+     * Rend un planning Unique auto-nettoyant : son programme d'extinction supprime, après avoir
+     * éteint, ses deux programmes (voir [onceSelfCleaningCalls]). Les appels d'origine sont relus
+     * sur l'appareil plutôt que reconstruits ici : ce qui y est écrit fait foi. Best-effort : si
+     * la lecture ou l'écriture échoue, le planning est créé quand même et le nettoyage d'un Unique
+     * passé à la prochaine lecture ([getPlannings]) reste le filet.
+     */
+    private suspend fun makeOnceSelfCleaning(ip: String, onId: Int, offId: Int) {
+        val off = rpcClient.scheduleList(ip).getOrNull()?.jobs?.firstOrNull { it.id == offId }
+        val updated = off?.let { rpcClient.scheduleSetCalls(ip, offId, onceSelfCleaningCalls(it.calls, onId, offId)) }
+        if (updated !is RpcResult.Success) {
+            logger.warn(DiagnosticLogger.RPC, "Unique @ $ip : auto-suppression non posée (programme n° $offId), nettoyage laissé à l'appli")
+        }
     }
 
     /**

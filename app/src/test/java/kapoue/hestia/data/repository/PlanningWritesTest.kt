@@ -41,6 +41,22 @@ class PlanningWritesTest {
         assertTrue(orphanCutoffScriptIds(others, emptyList()).isEmpty())
     }
 
+    @Test fun `a job that deletes programs does not count as calling a script`() =
+        assertEquals(listOf(5), orphanCutoffScriptIds(listOf(script(5)), listOf(job(1, "Schedule.Delete" to 5))))
+
+    @Test fun `a one-time switch-off keeps its calls first, then deletes both programs`() {
+        val off = job(8, "Switch.Set" to 0, "Script.Eval" to 4).calls
+        val calls = onceSelfCleaningCalls(off, onJobId = 7, offJobId = 8)
+        assertEquals(listOf("Switch.Set", "Script.Eval", "Schedule.Delete", "Schedule.Delete"), calls.map { it.method })
+        assertEquals(off, calls.take(2))
+        assertEquals(listOf("""{"id":7}""", """{"id":8}"""), calls.drop(2).map { it.params.toString() })
+    }
+
+    @Test fun `making a switch-off self-cleaning twice does not stack deletions`() {
+        val once = onceSelfCleaningCalls(job(8, "Switch.Set" to 0).calls, 7, 8)
+        assertEquals(once, onceSelfCleaningCalls(once, 7, 8))
+    }
+
     @Test fun `threshold is unread only when a cut-off script exists without a value`() {
         val days = (0..6).toSet()
         assertTrue(Planning(8, 0, 10, 0, days, cutoffScriptId = 3).thresholdUnread)

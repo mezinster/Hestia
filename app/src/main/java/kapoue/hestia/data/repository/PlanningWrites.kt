@@ -2,7 +2,10 @@ package kapoue.hestia.data.repository
 
 import kapoue.hestia.data.rpc.model.ScheduleJob
 import kapoue.hestia.data.rpc.model.ScriptEntry
+import kapoue.hestia.data.rpc.model.ScheduleCall
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonPrimitive
 
 /** Préfixe des scripts de coupure dédiés à un planning (voir `ChargeScriptGenerator.uniquePlanningScriptName`). */
@@ -37,4 +40,20 @@ fun orphanCutoffScriptIds(scripts: List<ScriptEntry>, jobs: List<ScheduleJob>): 
     return scripts
         .filter { it.name?.startsWith(PLANNING_CUTOFF_SCRIPT_PREFIX) == true && !it.running && it.id !in called }
         .map { it.id }
+}
+
+/**
+ * Appels du programme d'extinction d'un planning **Unique** une fois rendu auto-nettoyant : ses
+ * appels d'origine ([offCalls], l'extinction en tête), puis la suppression de ses deux programmes.
+ *
+ * Pour l'appareil, un Unique est un programme **annuel** : son heure porte un jour et un mois,
+ * jamais d'année. Tant que seule l'appli le retirait une fois passé — à condition d'être ouverte
+ * entre-temps — il pouvait se rejouer l'année suivante. Avec ces appels, l'appareil s'en charge
+ * lui-même, appli fermée. L'extinction reste le premier appel : rien n'est supprimé avant elle.
+ * Sans effet si les suppressions y sont déjà.
+ */
+fun onceSelfCleaningCalls(offCalls: List<ScheduleCall>, onJobId: Int, offJobId: Int): List<ScheduleCall> {
+    val kept = offCalls.filterNot { it.method == "Schedule.Delete" }
+    val deletes = listOf(onJobId, offJobId).map { id -> ScheduleCall("Schedule.Delete", buildJsonObject { put("id", id) }) }
+    return kept + deletes
 }

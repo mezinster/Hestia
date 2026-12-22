@@ -10,6 +10,7 @@ import kapoue.hestia.data.rpc.model.DeviceInfoResult
 import kapoue.hestia.data.rpc.model.LedUiConfigResult
 import kapoue.hestia.data.rpc.model.RpcEnvelope
 import kapoue.hestia.data.rpc.model.RpcRequest
+import kapoue.hestia.data.rpc.model.ScheduleCall
 import kapoue.hestia.data.rpc.model.ScheduleCreateResult
 import kapoue.hestia.data.rpc.model.ScheduleDeleteResult
 import kapoue.hestia.data.rpc.model.ScheduleListResult
@@ -505,6 +506,34 @@ class ShellyRpcClient @Inject constructor(
         },
         ScheduleCreateResult.serializer(),
     )
+
+    /**
+     * Remplace les appels du programme [id] par [calls] (même forme que dans `Schedule.List`),
+     * sans toucher à son heure — sert à compléter l'extinction d'un planning Unique par la
+     * suppression de ses deux programmes (voir `DeviceRepository.makeOnceSelfCleaning`).
+     */
+    suspend fun scheduleSetCalls(ip: String, id: Int, calls: List<ScheduleCall>): RpcResult<ScheduleDeleteResult> =
+        call(
+            ip,
+            "Schedule.Update",
+            buildJsonObject {
+                put("id", id)
+                put(
+                    "calls",
+                    buildJsonArray {
+                        calls.forEach { c ->
+                            add(
+                                buildJsonObject {
+                                    put("method", c.method)
+                                    c.params?.let { put("params", it) }
+                                },
+                            )
+                        }
+                    },
+                )
+            },
+            ScheduleDeleteResult.serializer(),
+        )
 
     /** Appel `HTTP.Request` (POST vers ntfy), partagé entre `Schedule.Create` et les scripts. */
     private fun ntfyCall(topic: String, title: String?, body: String): JsonObject = buildJsonObject {
