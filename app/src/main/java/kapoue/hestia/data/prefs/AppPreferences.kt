@@ -265,6 +265,14 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
         get() = prefs.getString(KEY_CUTOFF_UPGRADE_STAMP, "") ?: ""
         set(value) { prefs.edit().putString(KEY_CUTOFF_UPGRADE_STAMP, value).apply() }
 
+    /**
+     * Version du code des relais fumée posés par cette installation (voir
+     * `SmokeRelayScriptGenerator.VERSION`). 0 = jamais noté : les relais sont réécrits une fois.
+     */
+    var smokeRelayVersion: Int
+        get() = prefs.getInt(KEY_SMOKE_RELAY_VERSION, 0)
+        set(value) { prefs.edit().putInt(KEY_SMOKE_RELAY_VERSION, value).apply() }
+
     // --- Minuteurs en attente (mémos pour notifier la fin d'un « Active pour » / coupure seuil) ---
 
     fun pendingTimers(): List<PendingTimer> =
@@ -407,6 +415,7 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
         const val KEY_CLOUD_SERVER = "cloud_server"
         const val KEY_FIRMWARE_CHECK_LAST_DATE = "firmware_check_last_date"
         const val KEY_CUTOFF_UPGRADE_STAMP = "cutoff_upgrade_stamp"
+        const val KEY_SMOKE_RELAY_VERSION = "smoke_relay_version"
         val json = Json { ignoreUnknownKeys = true }
     }
 }

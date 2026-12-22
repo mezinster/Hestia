@@ -35,6 +35,15 @@ object SmokeRelayScriptGenerator {
     /** Un seul nom, fixe : un seul script de ce type par appareil physique, partagé par tous les détecteurs relayés. */
     const val SCRIPT_NAME = "hestia_smoke_relay"
 
+    /**
+     * Version du code du relais, notée dans [AppPreferences][kapoue.hestia.data.prefs.AppPreferences]
+     * une fois tous les relais réécrits : la monter fait réécrire les relais déjà posés au
+     * lancement suivant (voir `DeviceRepository.upgradeSmokeRelayIfDue`).
+     *  - 2 (2026-12-22) : alarme réelle en priorité urgente, et même identifiant ntfy sur tous les
+     *    relais pour une même alarme (une seule notification au lieu d'une par relais).
+     */
+    const val VERSION = 2
+
     /** [mac] sans deux-points, majuscules ([kapoue.hestia.data.local.entity.Device.cloudId]) ; [name] affiché dans la notif (titre). */
     data class DeviceName(val mac: String, val name: String)
 
@@ -72,15 +81,33 @@ object SmokeRelayScriptGenerator {
         function notifySmoke(event, mac) {
           if (!CFG.topic) return;
           let name = mac;
+          let rank = 0;
           for (let i = 0; i < CFG.names.length; i++) {
-            if (CFG.names[i][0] === mac) { name = CFG.names[i][1]; break; }
+            if (CFG.names[i][0] === mac) { name = CFG.names[i][1]; rank = i + 1; break; }
           }
           let body = "";
           if (event === "smoke.alarm") body = CFG.bodies.alarm;
           else if (event === "smoke.alarm_off") body = CFG.bodies.alarm_off;
           else if (event === "smoke.alarm_test") body = CFG.bodies.alarm_test;
           if (body === "") return;
-          Shelly.call("HTTP.Request", { method: "POST", url: "https://ntfy.sh/" + CFG.topic, body: body, timeout: 5, headers: { Title: name } });
+          // Alarme réelle seulement : priorité urgente et pictogramme d'alarme (en-têtes ntfy), pour
+          // qu'elle passe le mode Ne pas déranger ; la fin d'alarme et le test restent en priorité
+          // normale.
+          let headers = (event === "smoke.alarm")
+            ? { Title: name, Priority: "urgent", Tags: "rotating_light" }
+            : { Title: name };
+          // Même identifiant sur tous les relais pour une même alarme : l'appli ntfy (1.22.2 ou
+          // plus) remplace la notification au lieu d'en ajouter une par relais — la redondance des
+          // relais est gardée sans les doublons. Lettres et chiffres seulement : rang du détecteur
+          // dans la liste (la même sur tous les relais — jamais son adresse MAC, qui n'a pas à
+          // sortir du réseau local), événement, minute en cours (les relais reçoivent l'appel du
+          // détecteur à la même seconde).
+          let sys = Shelly.getComponentStatus("sys");
+          if (sys && sys.unixtime) {
+            let code = (event === "smoke.alarm") ? "a" : ((event === "smoke.alarm_off") ? "o" : "t");
+            headers["X-Sequence-ID"] = "hsmk" + JSON.stringify(rank) + code + JSON.stringify(Math.floor(sys.unixtime / 60));
+          }
+          Shelly.call("HTTP.Request", { method: "POST", url: "https://ntfy.sh/" + CFG.topic, body: body, timeout: 5, headers: headers });
         }
     """.trimIndent()
 

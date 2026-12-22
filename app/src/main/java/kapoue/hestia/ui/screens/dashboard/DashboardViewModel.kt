@@ -68,6 +68,8 @@ class DashboardViewModel @Inject constructor(
             // Changements de notifications d'un canal restés en attente (injoignable, ou planning
             // avec seuil en cours) : retentés ici seulement, voir applyPendingNotifyResyncs.
             repository.applyPendingNotifyResyncs()
+            // Relais des alarmes fumée posés avec un ancien code : réécrits une fois.
+            repository.upgradeSmokeRelayIfDue()
         }
     }
 

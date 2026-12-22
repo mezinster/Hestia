@@ -3229,6 +3229,20 @@ class DeviceRepository @Inject constructor(
     }
 
     /**
+     * Réécrit, au lancement de l'appli, les relais posés avec un code plus ancien que
+     * [SmokeRelayScriptGenerator.VERSION] — sans quoi une amélioration du relais (priorité urgente,
+     * alarme sans doublon) n'atteindrait jamais un relais déjà en place, tant que l'utilisateur ne
+     * touche pas à ntfy. Ne fait rien sans détecteur, ni tant que ntfy n'a jamais été réglé ici ;
+     * tant qu'un relais ne répond pas, retenté au lancement suivant. Aucune tâche de fond.
+     */
+    suspend fun upgradeSmokeRelayIfDue() {
+        if (appPreferences.smokeRelayVersion >= SmokeRelayScriptGenerator.VERSION) return
+        if (ntfyNeverSetHere()) return
+        logger.info(DiagnosticLogger.RPC, "Relais fumée : mise à niveau vers la version ${SmokeRelayScriptGenerator.VERSION}")
+        resyncSmokeRelayInternal()
+    }
+
+    /**
      * Rattrapage best-effort : appelé par le Tableau dès qu'un détecteur répond en local (donc
      * réveillé, la seule fenêtre où poser un webhook a un sens) — même principe que
      * [ntfyCatchUpIfNeeded], ne fait rien s'il est déjà à jour pour la génération ntfy courante.
@@ -3298,6 +3312,9 @@ class DeviceRepository @Inject constructor(
         // Aucun relais prêt mais un candidat n'a simplement pas répondu : la liste vide ne prouve
         // rien, les webhooks en place sur les détecteurs ne sont pas retirés (voir keepWebhooksUntouched).
         val keepIfNone = keepWebhooksUntouched(deployed)
+        // Tous les relais visités viennent d'être réécrits avec le code courant : version notée,
+        // sauf si l'un d'eux n'a pas répondu (retenté au lancement suivant).
+        if (deployed.none { it is RelayDeploy.Failed }) appPreferences.smokeRelayVersion = SmokeRelayScriptGenerator.VERSION
         // Bandeau de couverture zéro (Lot 4c) : dernier résultat connu, pas recalculé à l'ouverture
         // de l'app — seulement à chaque resynchronisation réelle comme celle-ci.
         //
