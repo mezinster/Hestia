@@ -1592,7 +1592,7 @@ class DeviceRepository @Inject constructor(
      * Un éventuel second appel `Script.Start` (job allumage) donne [Planning.cutoffScriptId].
      */
     private fun reconstructPlannings(jobs: List<ScheduleJob>, control: ChannelControl, channelId: Int): List<Planning> {
-        data class Ev(val jobId: Int, val minutes: Int, val on: Boolean, val days: Set<Int>, val date: LocalDate?, val scriptId: Int?)
+        data class Ev(val jobId: Int, val minutes: Int, val on: Boolean, val days: Set<Int>, val date: LocalDate?, val scriptId: Int?, val enable: Boolean)
         val events = jobs.mapNotNull { job ->
             val call = job.actionFor(control, channelId) ?: return@mapNotNull null
             val params = call.params ?: return@mapNotNull null
@@ -1600,7 +1600,7 @@ class DeviceRepository @Inject constructor(
             val parsed = ScheduleCodec.parse(job.timespec) ?: return@mapNotNull null
             val scriptCall = job.calls.firstOrNull { it.method == "Script.Start" || it.method == "Script.Stop" }
             val scriptId = scriptCall?.params?.get("id")?.jsonPrimitive?.intOrNull
-            Ev(job.id, parsed.hour * 60 + parsed.minute, on, parsed.days, parsed.date, scriptId)
+            Ev(job.id, parsed.hour * 60 + parsed.minute, on, parsed.days, parsed.date, scriptId, job.enable)
         }
         val ons = events.filter { it.on }.sortedBy { it.minutes }
         val offs = events.filterNot { it.on }.toMutableList()
@@ -1618,7 +1618,8 @@ class DeviceRepository @Inject constructor(
                 startHour = on.minutes / 60, startMinute = on.minutes % 60,
                 endHour = match.minutes / 60, endMinute = match.minutes % 60,
                 days = on.days, onJobId = on.jobId, offJobId = match.jobId, date = on.date,
-                cutoffScriptId = on.scriptId,
+                // L'allumage décide si le créneau a lieu : c'est son interrupteur qui fait foi.
+                cutoffScriptId = on.scriptId, enabled = on.enable,
             )
         }
         return plannings.sortedWith(planningDisplayOrder)
@@ -1764,6 +1765,8 @@ class DeviceRepository @Inject constructor(
         date: LocalDate?,
         cutoffThresholdW: Int?,
         scriptId: Int?,
+        /** Faux = programmes créés désactivés (réécriture d'un planning désactivé sur l'appareil). */
+        enabled: Boolean = true,
     ): Pair<Int, Int>? {
         val startMin = startHour * 60 + startMinute
         val endMin = endHour * 60 + endMinute
@@ -1787,10 +1790,12 @@ class DeviceRepository @Inject constructor(
             scriptId = scriptId,
             scriptCode = if (scriptId != null) "planEnd()" else null,
             ntfyTopic = if (scriptId != null) null else ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.endBody,
+            enable = enabled,
         ).getOrNull()?.id ?: return null
         val onId = rpcClient.scheduleCreate(
             ip, onTimespec, channelControlFor(device), device.switchId, on = true, scriptCallMethod = "Script.Start", scriptId = scriptId,
             ntfyTopic = ntfy?.topic, ntfyTitle = ntfy?.title, ntfyBody = ntfy?.startBody,
+            enable = enabled,
         ).getOrNull()?.id
         if (onId == null) {
             // Pas d'extinction orpheline si on peut encore la retirer ; sinon elle est inoffensive.
@@ -2099,7 +2104,12 @@ class DeviceRepository @Inject constructor(
             null
         }
 
-        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        // Un planning désactivé depuis l'interface web de l'appareil le reste après réécriture
+        // (modification, resynchronisation ntfy, mise à niveau) : Hestia ne le réactive jamais seul.
+        val keepEnabled = old.enabled
+        val jobs = createPlanningJobs(
+            ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId, enabled = keepEnabled,
+        )
         if (jobs == null) {
             // Un script réutilisé appartient encore à l'ancien planning, resté en place : on le garde.
             if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
@@ -2116,7 +2126,7 @@ class DeviceRepository @Inject constructor(
             old.offJobId?.let { rpcClient.scheduleDelete(ip, it) }
             if (reusedScriptId == null) old.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
         }
-        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
+        if (keepEnabled) applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
         // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
         // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
         appPreferences.clearPlanningDisabledToday(device.id)
@@ -2209,6 +2219,12 @@ class DeviceRepository @Inject constructor(
             logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : seuil de coupure non relu, pause refusée")
             return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
         }
+        // Désactivé sur l'appareil : le mémo de pause ne retient pas cet état, la reprise le
+        // recréerait actif. Il ne tourne déjà pas ; l'écran ne propose pas la pause.
+        if (!planning.enabled) {
+            logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : désactivé sur l'appareil, pause refusée")
+            return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
+        }
         val result = deletePlanningNow(device, planning)
         if (result is RpcResult.Success) {
             pausedPlanningDao.insert(
@@ -2291,8 +2307,15 @@ class DeviceRepository @Inject constructor(
         // même jour sur Shelly.Update) était indiscernable d'un vrai échec sans aller vérifier la
         // version installée à la main.
         logger.info(DiagnosticLogger.RPC, "Firmware $ip : version installée $installed, ${checkResult.describeForLog()}")
+        // Le bandeau « Maj dispo » du Tableau suit la dernière vérification, quelle qu'elle soit
+        // (2026-12-22) : jusque-là seul le passage automatique le posait, et un « Vérifier » à la
+        // main qui trouvait l'appareil à jour le laissait affiché jusqu'au lendemain.
+        setFirmwareUpdateAvailable(device, checkResult is FirmwareCheckResult.UpdateAvailable)
         return checkResult
     }
+
+    /** Vrai pour un appareil factice du mode démo : aucun appel réseau n'a de sens pour lui. */
+    fun isDemoDevice(device: Device): Boolean = device.ipAddress.startsWith(DEMO_IP_PREFIX)
 
     private fun FirmwareCheckResult.describeForLog(): String = when (this) {
         is FirmwareCheckResult.UpToDate -> "à jour"
@@ -2395,19 +2418,20 @@ class DeviceRepository @Inject constructor(
      */
     suspend fun checkFirmwareUpdatesIfDue() {
         val today = LocalDate.now().toString()
-        if (appPreferences.lastFirmwareCheckDate == today) return
         val byIp = getDevicesOnce().groupBy { it.ipAddress }
-        for (members in byIp.values) {
+        for ((address, members) in byIp) {
             val first = members.first()
             if (first.ipAddress.startsWith(DEMO_IP_PREFIX)) continue
-            val cloudEnabled = (getCloudInfo(first) as? CloudInfo.Available)?.enabled == true
-            if (!cloudEnabled) continue
-            val result = checkFirmwareUpdate(first)
-            val available = result is FirmwareCheckResult.UpdateAvailable
-            // Lignes relues en base : l'instantané date d'avant les appels réseau ci-dessus.
-            deviceDao.updateFresh(members.map { it.id }) { it.copy(firmwareUpdateAvailable = available) }
+            // Par appareil (2026-12-22) : n'est noté « vu aujourd'hui » que celui qui a répondu.
+            // Un appareil injoignable à ce lancement-ci est retenté au lancement suivant, au lieu
+            // d'attendre le lendemain comme avec la date unique d'avant.
+            if (appPreferences.firmwareCheckedOn(address) == today) continue
+            val cloud = getCloudInfo(first) as? CloudInfo.Available ?: continue
+            // Cloud coupé : pas de consentement, rien à demander aujourd'hui (réponse reçue : noté).
+            // Le bandeau est posé ou levé par checkFirmwareUpdate lui-même.
+            if (cloud.enabled && checkFirmwareUpdate(first) is FirmwareCheckResult.Error) continue
+            appPreferences.setFirmwareCheckedOn(address, today, byIp.keys)
         }
-        appPreferences.lastFirmwareCheckDate = today
     }
 
     /**
@@ -2431,9 +2455,13 @@ class DeviceRepository @Inject constructor(
         }
     }
 
-    private suspend fun clearFirmwareUpdateAvailable(device: Device) {
+    private suspend fun clearFirmwareUpdateAvailable(device: Device) = setFirmwareUpdateAvailable(device, false)
+
+    /** Pose ou lève le bandeau « Maj dispo » pour tous les canaux de l'appareil physique de [device]. */
+    private suspend fun setFirmwareUpdateAvailable(device: Device, available: Boolean) {
         val ids = (listOf(device) + siblingsSharingIp(device)).map { it.id }
-        deviceDao.updateFresh(ids) { it.copy(firmwareUpdateAvailable = false) }
+        // Lignes relues en base : l'instantané de l'appelant date d'avant ses appels réseau.
+        deviceDao.updateFresh(ids) { it.copy(firmwareUpdateAvailable = available) }
     }
 
     /**
@@ -3213,6 +3241,20 @@ class DeviceRepository @Inject constructor(
     }
 
     /**
+     * Réécrit, au lancement de l'appli, les relais posés avec un code plus ancien que
+     * [SmokeRelayScriptGenerator.VERSION] — sans quoi une amélioration du relais (priorité urgente,
+     * alarme sans doublon) n'atteindrait jamais un relais déjà en place, tant que l'utilisateur ne
+     * touche pas à ntfy. Ne fait rien sans détecteur, ni tant que ntfy n'a jamais été réglé ici ;
+     * tant qu'un relais ne répond pas, retenté au lancement suivant. Aucune tâche de fond.
+     */
+    suspend fun upgradeSmokeRelayIfDue() {
+        if (appPreferences.smokeRelayVersion >= SmokeRelayScriptGenerator.VERSION) return
+        if (ntfyNeverSetHere()) return
+        logger.info(DiagnosticLogger.RPC, "Relais fumée : mise à niveau vers la version ${SmokeRelayScriptGenerator.VERSION}")
+        resyncSmokeRelayInternal()
+    }
+
+    /**
      * Rattrapage best-effort : appelé par le Tableau dès qu'un détecteur répond en local (donc
      * réveillé, la seule fenêtre où poser un webhook a un sens) — même principe que
      * [ntfyCatchUpIfNeeded], ne fait rien s'il est déjà à jour pour la génération ntfy courante.
@@ -3282,6 +3324,9 @@ class DeviceRepository @Inject constructor(
         // Aucun relais prêt mais un candidat n'a simplement pas répondu : la liste vide ne prouve
         // rien, les webhooks en place sur les détecteurs ne sont pas retirés (voir keepWebhooksUntouched).
         val keepIfNone = keepWebhooksUntouched(deployed)
+        // Tous les relais visités viennent d'être réécrits avec le code courant : version notée,
+        // sauf si l'un d'eux n'a pas répondu (retenté au lancement suivant).
+        if (deployed.none { it is RelayDeploy.Failed }) appPreferences.smokeRelayVersion = SmokeRelayScriptGenerator.VERSION
         // Bandeau de couverture zéro (Lot 4c) : dernier résultat connu, pas recalculé à l'ouverture
         // de l'app — seulement à chaque resynchronisation réelle comme celle-ci.
         //

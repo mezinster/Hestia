@@ -60,4 +60,17 @@ class StandDownScriptTest {
         assertEquals(1798000000L, configs[0].blockedOffUntil)
         assertNull(configs[1].blockedOffUntil)
     }
+
+    @Test fun `only a real smoke alarm is sent with urgent priority`() {
+        val code = SmokeRelayScriptGenerator.generate(
+            "topic", listOf(SmokeRelayScriptGenerator.DeviceName("AABBCCDDEEFF", "Hall")),
+            SmokeRelayScriptGenerator.Bodies("alarm", "off", "test"),
+        )
+        assertTrue(code.contains("""(event === "smoke.alarm")
+            ? { Title: name, Priority: "urgent", Tags: "rotating_light" }
+            : { Title: name };""".replace("\n            ", "\n    ")))
+        // Identifiant commun à tous les relais : rang du détecteur, événement, minute — jamais sa MAC.
+        assertTrue(code.contains("""headers["X-Sequence-ID"] = "hsmk" + JSON.stringify(rank) + code + JSON.stringify(Math.floor(sys.unixtime / 60));"""))
+        assertFalse(code.contains(""""hsmk" + mac"""))
+    }
 }

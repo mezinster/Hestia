@@ -68,6 +68,8 @@ class DashboardViewModel @Inject constructor(
             // Changements de notifications d'un canal restés en attente (injoignable, ou planning
             // avec seuil en cours) : retentés ici seulement, voir applyPendingNotifyResyncs.
             repository.applyPendingNotifyResyncs()
+            // Relais des alarmes fumée posés avec un ancien code : réécrits une fois.
+            repository.upgradeSmokeRelayIfDue()
         }
     }
 
@@ -123,6 +125,9 @@ class DashboardViewModel @Inject constructor(
     // relevé de 5 s), dernière liste conservée entre deux relectures ou si la lecture échoue.
     private val coverEvents = MutableStateFlow<Map<Long, List<CoverEvent>>>(emptyMap())
     private val coverEventsLoadedAt = mutableMapOf<Long, Long>()
+
+    /** Dernière lecture des plannings de chaque canal (ms), voir [planningReadGroups]. */
+    private val planningsLoadedAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 
     // Renseigné par la couche UI (qui seule connaît le Context) à chaque reprise d'écran.
     private val _permissionUsable = MutableStateFlow(true)
@@ -208,6 +213,8 @@ class DashboardViewModel @Inject constructor(
         if (!userInitiated && !force && refreshJob?.isActive == true) return
         if (userInitiated || force) refreshJob?.cancel()
         if (userInitiated) coverEventsLoadedAt.clear()
+        // Tirage manuel ou relevé forcé (fin d'un créneau) : plannings relus sans attendre 30 s.
+        if (userInitiated || force) planningsLoadedAt.clear()
         refreshJob = viewModelScope.launch {
             if (!_permissionUsable.value) {
                 // Aucune interrogation tentée, aucune tuile affichée : le bandeau global du
@@ -295,17 +302,6 @@ class DashboardViewModel @Inject constructor(
                         }
                     }.awaitAll()
                 }
-                val presenceResults = async {
-                    // Scripts relais (présence, minuteur bouton) : jamais pour un variateur ni un volet.
-                    devices.filter { it.hasScripting && !it.isLight && !it.isCover }.map { device ->
-                        async { device.id to loadPresence(device) }
-                    }.awaitAll()
-                }
-                val planningResults = async {
-                    devices.filter { it.supportsSwitch || it.isLight }.map { device ->
-                        async { device.id to repository.getPlannings(device).getOrNull().orEmpty() }
-                    }.awaitAll()
-                }
                 // Relevé précédent conservé avant écrasement — sert de référence ci-dessous pour
                 // exiger une vraie transition allumé→éteint, pas juste « actuellement éteint ».
                 val previousStatuses = statuses.value
@@ -318,10 +314,37 @@ class DashboardViewModel @Inject constructor(
                 val coverIds = devices.filter { it.isCover }.map { it.id }.toSet()
                 coverEvents.value = coverEvents.value.filterKeys { it in coverIds }
                 coverEventsLoadedAt.keys.retainAll(coverIds)
-                presences.value = presenceResults.await()
-                    .mapNotNull { (id, info) -> info?.let { id to it } }
+                // Plannings : après les états, pour ne lire que les canaux qui répondent en local,
+                // au plus toutes les 30 s, les canaux d'un même appareil l'un après l'autre (voir
+                // planningReadGroups). Une lecture ratée garde la liste précédente.
+                val planningDevices = devices.filter { it.supportsSwitch || it.isLight }
+                val nowMs = System.currentTimeMillis()
+                val groups = planningReadGroups(planningDevices, planningsLoadedAt, nowMs) { device ->
+                    if (device.isLight) {
+                        lightStatuses.value[device.id] is LightStatus.Online
+                    } else {
+                        (statuses.value[device.id] as? TileStatus.Online)?.viaCloud == false
+                    }
+                }
+                val freshPlannings = groups.map { members ->
+                    async {
+                        members.mapNotNull { device ->
+                            // Horodatage posé avant l'appel : un échec n'est pas réessayé à chaque relevé de 5 s.
+                            planningsLoadedAt[device.id] = nowMs
+                            repository.getPlannings(device).getOrNull()?.let { device.id to it }
+                        }
+                    }
+                }.awaitAll().flatten()
+                val planningIds = planningDevices.map { it.id }.toSet()
+                planningsLoadedAt.keys.retainAll(planningIds)
+                plannings.value = plannings.value.filterKeys { it in planningIds } + freshPlannings
+                // Présence en cours déduite de la même liste, sans seconde lecture ; recalculée à
+                // chaque relevé (l'heure avance même quand la liste n'est pas relue). Scripts
+                // relais seulement : jamais pour un variateur ni un volet.
+                val now = java.time.LocalDateTime.now()
+                presences.value = devices.filter { it.hasScripting && !it.isLight && !it.isCover }
+                    .mapNotNull { device -> activePresence(plannings.value[device.id].orEmpty(), now)?.let { device.id to it } }
                     .toMap()
-                plannings.value = planningResults.await().toMap()
                 // Planning récurrent désactivé pour aujourd'hui : un appui bouton physique pendant
                 // sa fenêtre est détectable sans rien changer côté appareil (pas de script à
                 // modifier, contrairement à la présence) — juste mémoriser localement, la coupure
@@ -594,18 +617,6 @@ class DashboardViewModel @Inject constructor(
     }
 
     /**
-     * Simulation de présence en cours sur cet appareil, ou null. L'exécution est vérifiée sur
-     * l'appareil (via [DeviceRepository.getPlannings], qui fusionne plannings précis et
-     * simulations de présence depuis la fusion du 2026-08-18) ; les horaires viennent du cache
-     * local (ils n'ont d'intérêt qu'affichés).
-     */
-    private suspend fun loadPresence(device: Device): PresenceInfo? {
-        val plannings = repository.getPlannings(device).getOrNull().orEmpty()
-        val active = plannings.firstOrNull { it.isPresence && it.isActiveNow() } ?: return null
-        return PresenceInfo(active.startHour, active.startMinute, active.endHour, active.endMinute)
-    }
-
-    /**
      * Mode démo (build debug uniquement) : ajoute/retire des appareils fictifs pour les
      * captures d'écran. Déclenché par un appui long sur le titre « Hestia ».
      */
@@ -653,6 +664,9 @@ class DashboardViewModel @Inject constructor(
 
     /** Au retour sur le Tableau (ex. depuis le Détail) : les événements sont relus au prochain relevé, sans attendre 30 s. */
     fun invalidateCoverEvents() = coverEventsLoadedAt.clear()
+
+    /** Au retour sur le Tableau (ex. depuis le Détail, où un planning a pu changer) : plannings relus au prochain relevé. */
+    fun invalidatePlannings() = planningsLoadedAt.clear()
 
     /** Relit les événements du volet s'ils datent de plus de 30 s ; en cas d'échec, garde la liste précédente. */
     private suspend fun refreshCoverEventsIfDue(device: Device) {

@@ -497,3 +497,38 @@ tests unitaires seulement (`SmokeWebhookSyncTest`, `NtfySetupTest`, `BackupValid
 
 - [ ] Faux appareil refusant `Script.Create` : lancer « sans limite de durée » avec seuil → la prise est rééteinte et le
   Tableau affiche « La coupure automatique n'a pas pu être installée… ». Prise injoignable : « La prise n'a pas répondu… ».
+
+## Fiabilité — lot 2 (fork, 2026-12-22)
+
+Vérifié ici par les tests unitaires (`PlanningWritesTest`, `StandDownScriptTest`, `PlanningRefreshTest`) et, pour le
+script relais, par une exécution sous Node. Les points ci-dessous demandent un **vrai appareil**.
+
+**Planning désactivé sur l'appareil**
+
+- [ ] Depuis l'interface web de la prise, désactiver les programmes d'un planning : dans Configurer il est estompé avec
+  « Désactivé sur l'appareil : ce créneau n'a pas lieu… », jamais « En cours », bouton pause inactif ; la tuile ne dit pas « Planifié ».
+- [ ] Modifier son heure depuis Hestia : `Schedule.List` montre les nouveaux programmes toujours `enable:false`.
+- [ ] Le réactiver depuis l'interface web : il redevient normal à la lecture suivante.
+
+**Alarme fumée**
+
+- [ ] Au premier lancement après la mise à jour : journal « Relais fumée : mise à niveau vers la version 2 », le code du
+  script `hestia_smoke_relay` contient `Priority: "urgent"`.
+- [ ] Alarme réelle (ou fumée d'essai) avec deux prises relais : **une seule** notification, en priorité urgente avec le
+  pictogramme d'alarme (appli ntfy 1.22.2 ou plus). Test du détecteur et fin d'alarme : priorité normale.
+- [ ] Vérifier sur ntfy.sh que l'identifiant de la notification ne contient pas l'adresse MAC du détecteur.
+
+**Firmware**
+
+- [ ] Bandeau « Maj dispo » affiché, installer la mise à jour depuis l'interface web, puis « Vérifier » dans Hestia :
+  le bandeau disparaît tout de suite.
+- [ ] Prise débranchée au lancement, puis rebranchée et appli relancée le même jour : sa vérification a lieu (journal « Firmware … »).
+- [ ] En 4G/5G avec le repli Cloud : pas de bandeau sur la tuile ; Modifier affiche « L'appareil ne répond pas sur le réseau local… »
+  à la place de Vérifier et Redémarrer.
+
+**Charge réseau du Tableau**
+
+- [ ] Journal ou capture réseau, Tableau ouvert sur un bloc 4 prises : `Schedule.List` au plus une fois par canal toutes
+  les 30 s, plus rien pour une prise débranchée.
+- [ ] Créer un planning dans Configurer, revenir au Tableau : la tuile le reflète au relevé suivant (≤ 5 s), pas après 30 s.
+- [ ] Présence en cours : la tuile passe à « Présence » à l'heure dite, et en sort à la fin, sans relancer l'appli.

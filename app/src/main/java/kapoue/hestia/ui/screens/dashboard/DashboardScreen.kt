@@ -124,6 +124,7 @@ fun DashboardScreen(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             viewModel.updatePermission(LocalNetworkPermission.isUsable(context))
             viewModel.invalidateCoverEvents()
+            viewModel.invalidatePlannings()
             while (true) {
                 viewModel.refresh()
                 delay(5_000)

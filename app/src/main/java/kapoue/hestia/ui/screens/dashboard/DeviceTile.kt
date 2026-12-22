@@ -191,7 +191,7 @@ fun DeviceTile(
             if (accessIssue != null) {
                 AccessIssueBanner(issue = accessIssue, onClick = onOpenFirmware)
             }
-            if (tile.device.firmwareUpdateAvailable) {
+            if (tile.showsFirmwareBanner()) {
                 FirmwareUpdateBanner(onClick = onOpenFirmware)
             }
         }
@@ -455,7 +455,7 @@ fun SmokeDetectorTile(
             if (accessIssue == null && cutoffToReview) {
                 CutoffReviewBanner(onClick = onOpenDetail)
             }
-            if (tile.device.firmwareUpdateAvailable) {
+            if (tile.showsFirmwareBanner()) {
                 FirmwareUpdateBanner(onClick = onOpenFirmware)
             }
         }
@@ -851,7 +851,7 @@ fun DeviceStripRow(
             if (accessIssue != null) {
                 AccessIssueBanner(issue = accessIssue, onClick = { onOpenFirmware(members.first().device.id) })
             }
-            if (members.any { it.device.firmwareUpdateAvailable }) {
+            if (members.any { it.showsFirmwareBanner() }) {
                 FirmwareUpdateBanner(onClick = { onOpenFirmware(members.first().device.id) })
             }
         }

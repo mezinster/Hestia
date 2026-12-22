@@ -115,6 +115,8 @@ data class AddEditUiState(
     val driver: DriverType = DriverType.SHELLY_GEN2,
     /** Résultat de la dernière vérification manuelle de mise à jour firmware. */
     val firmwareCheck: FirmwareCheckResult? = null,
+    /** Faux si l'appareil ne répond pas en local (hors du Wi-Fi, éteint) : ni mise à jour ni redémarrage possibles. */
+    val localReachable: Boolean = true,
     val firmwareChecking: Boolean = false,
     val firmwareInstalling: Boolean = false,
     /** Message transitoire de l'installation (démarrée ou en échec), consommé par l'UI. */
@@ -278,13 +280,19 @@ class AddEditDeviceViewModel @Inject constructor(
                     val cloudInfo = repository.getCloudInfo(device)
                     _uiState.update { it.copy(cloudInfo = cloudInfo) }
                     (cloudInfo as? CloudInfo.Available)?.macId?.let { repository.cacheCloudId(groupMembers, it) }
+                    // La lecture ci-dessus est un appel local : sans réponse, l'appareil est hors
+                    // de portée (hors du Wi-Fi de la maison, éteint, endormi) et ni la mise à
+                    // jour ni le redémarrage ne passeront. La section Firmware l'explique alors au
+                    // lieu de proposer des boutons qui échouent. Aucun appel de plus pour le savoir.
+                    val reachable = cloudInfo is CloudInfo.Available || repository.isDemoDevice(device)
+                    _uiState.update { it.copy(localReachable = reachable) }
 
                     // Arrivée depuis le bandeau « Maj dispo » du Tableau (2026-09-23) : le détail
                     // exact (versions) n'est connu qu'ici, pas au moment de la vérification
                     // automatique qui a juste posé le drapeau — revérifie tout de suite plutôt que
                     // de laisser l'utilisateur retaper Vérifier pour une info qu'on vient de lui
                     // annoncer.
-                    if (scrollToFirmwareOnLoad) checkFirmwareUpdate()
+                    if (scrollToFirmwareOnLoad && reachable) checkFirmwareUpdate()
                 }
             }
         }

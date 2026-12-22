@@ -77,6 +77,8 @@ class NotificationWorker(
             // boucle suffit désormais, [Planning.isPresence] choisit juste le texte de notif.
             if (device.supportsSwitch || device.isLight) {
                 for (p in repository.getPlannings(device).getOrNull().orEmpty()) {
+                    // Désactivé sur l'appareil : ses bornes ne se produisent pas, rien à annoncer.
+                    if (!p.enabled) continue
                     val (startKind, startText) = if (p.isPresence) "pr-start" to R.string.notif_presence_started else "pl-start" to R.string.notif_planning_started
                     val (endKind, endText) = if (p.isPresence) "pr-end" to R.string.notif_presence_ended else "pl-end" to R.string.notif_planning_ended
                     ScheduleCodec.boundaryInstant(p.startMinutes, p.endMinutes, p.days, ScheduleCodec.Boundary.START, from, now, zone)?.let { t ->

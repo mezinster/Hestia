@@ -248,13 +248,22 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
     fun clearCloudCredentials() = setCloudCredentials(null, null)
 
     /**
-     * Date (ISO, [LocalDate]) du dernier passage de la vérification automatique du firmware — une
-     * fois par jour maximum, au lancement, uniquement pour les appareils avec le Cloud activé (voir
-     * CLAUDE.md et `DeviceRepository.checkFirmwareUpdatesIfDue`). Chaîne vide = jamais lancée.
+     * Jour ISO de la dernière vérification automatique du firmware **menée à bien** pour
+     * l'appareil d'adresse [ip]. Par appareil depuis le 2026-12-22 : avec la seule date globale
+     * d'avant, une prise injoignable au premier lancement du jour n'était revérifiée que le
+     * lendemain. La liste ne garde que les adresses passées à [setFirmwareCheckedOn].
      */
-    var lastFirmwareCheckDate: String
-        get() = prefs.getString(KEY_FIRMWARE_CHECK_LAST_DATE, "") ?: ""
-        set(value) { prefs.edit().putString(KEY_FIRMWARE_CHECK_LAST_DATE, value).apply() }
+    fun firmwareCheckedOn(ip: String): String? = firmwareCheckedMap()[ip]
+
+    /** Note [day] pour [ip] et oublie les adresses absentes de [knownIps] (appareils supprimés). */
+    fun setFirmwareCheckedOn(ip: String, day: String, knownIps: Set<String>) {
+        val updated = (firmwareCheckedMap() + (ip to day)).filterKeys { it in knownIps }
+        prefs.edit().putString(KEY_FIRMWARE_CHECKED_ON, json.encodeToString(updated)).apply()
+    }
+
+    private fun firmwareCheckedMap(): Map<String, String> =
+        runCatching { json.decodeFromString<Map<String, String>>(prefs.getString(KEY_FIRMWARE_CHECKED_ON, null) ?: "{}") }
+            .getOrDefault(emptyMap())
 
     /**
      * Dernier passage **complet** de la mise à niveau des scripts de coupure (voir
@@ -264,6 +273,14 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
     var lastCutoffUpgradeStamp: String
         get() = prefs.getString(KEY_CUTOFF_UPGRADE_STAMP, "") ?: ""
         set(value) { prefs.edit().putString(KEY_CUTOFF_UPGRADE_STAMP, value).apply() }
+
+    /**
+     * Version du code des relais fumée posés par cette installation (voir
+     * `SmokeRelayScriptGenerator.VERSION`). 0 = jamais noté : les relais sont réécrits une fois.
+     */
+    var smokeRelayVersion: Int
+        get() = prefs.getInt(KEY_SMOKE_RELAY_VERSION, 0)
+        set(value) { prefs.edit().putInt(KEY_SMOKE_RELAY_VERSION, value).apply() }
 
     // --- Minuteurs en attente (mémos pour notifier la fin d'un « Active pour » / coupure seuil) ---
 
@@ -405,8 +422,9 @@ class AppPreferences @Inject constructor(@ApplicationContext context: Context) {
         const val KEY_PLANNING_DISABLED_TODAY = "planning_disabled_today"
         const val KEY_CLOUD_AUTH_KEY = "cloud_auth_key"
         const val KEY_CLOUD_SERVER = "cloud_server"
-        const val KEY_FIRMWARE_CHECK_LAST_DATE = "firmware_check_last_date"
+        const val KEY_FIRMWARE_CHECKED_ON = "firmware_checked_on"
         const val KEY_CUTOFF_UPGRADE_STAMP = "cutoff_upgrade_stamp"
+        const val KEY_SMOKE_RELAY_VERSION = "smoke_relay_version"
         val json = Json { ignoreUnknownKeys = true }
     }
 }

@@ -400,7 +400,8 @@
     <string name="firmware_up_to_date">%1$s: up to date (version %2$s).</string>
     <string name="firmware_update_available">%1$s: update available. Installed version: %2$s. Available version: %3$s.</string>
     <string name="firmware_beta_only">%1$s: up to date (version %2$s). A beta version (%3$s) is available — Hestia only offers stable updates.</string>
-    <string name="firmware_check_error">Check failed. Make sure the device is reachable.</string>
+    <string name="firmware_check_error">Couldn\'t check. The device must be switched on and answer on your home Wi-Fi (not remotely).</string>
+    <string name="firmware_local_only">The device isn\'t answering on the local network. Updating and restarting only work on your home Wi-Fi, with the device switched on.</string>
     <string name="tile_firmware_update_banner">Update available</string>
     <string name="tile_tls_banner_required">Encrypted connection to confirm</string>
     <string name="tile_tls_banner_changed">Certificate changed</string>
@@ -412,7 +413,7 @@
     <string name="firmware_install_confirm_title">Install the update?</string>
     <string name="firmware_install_confirm_message">The device will restart to apply the update: whatever it powers will be cut for a few seconds. Don\'t unplug it during the operation.</string>
     <string name="firmware_install_confirm_ok">Install</string>
-    <string name="firmware_install_started">Installation started. The device will restart.</string>
+    <string name="firmware_install_started">Installation started. The device will restart, sometimes twice in a row: leave it plugged in for a few minutes.</string>
     <string name="firmware_install_error">Failed to start the installation. Try again.</string>
 
     <!-- Redémarrage manuel (dépannage), sous la section firmware -->
@@ -487,6 +488,7 @@
     <string name="planning_script_limit_reached">This device has no room left for another cut-off script. Save the planning without a threshold, or delete a planning that has one.</string>
     <string name="planning_error_threshold_unread">The cut-off threshold of this planning could not be read from the outlet, so nothing was changed. Reopen this screen once the outlet responds, then try again.</string>
     <string name="planning_row_threshold_unread">Cut-off threshold not read yet: editing and pausing are unavailable for now.</string>
+    <string name="planning_row_disabled_on_device">Disabled on the device: this window does not run. Re-enable it from the device\'s web interface.</string>
     <string name="planning_delete">Delete planning</string>
     <string name="planning_delete_title">Delete this planning?</string>
     <string name="planning_delete_message">The %1$s planning will be removed from the outlet.</string>

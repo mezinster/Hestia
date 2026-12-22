@@ -100,6 +100,14 @@ data class PresenceInfo(
 )
 
 /** Une tuile = un canal, avec son état courant. */
+/**
+ * Faut-il montrer le bandeau « Maj dispo » sur cette tuile ? Pas quand elle est vue par le repli
+ * Cloud (hors du Wi-Fi de la maison) : la mise à jour ne passe qu'en local, le bandeau mènerait à
+ * un écran où rien ne marche.
+ */
+fun TileUiState.showsFirmwareBanner(): Boolean =
+    device.firmwareUpdateAvailable && (status as? TileStatus.Online)?.viaCloud != true
+
 data class TileUiState(
     val device: Device,
     /** Sans objet pour un détecteur de fumée (`device.type == SMOKE_DETECTOR`) — [sensorStatus]
