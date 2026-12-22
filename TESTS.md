@@ -532,3 +532,34 @@ script relais, par une exécution sous Node. Les points ci-dessous demandent un 
   les 30 s, plus rien pour une prise débranchée.
 - [ ] Créer un planning dans Configurer, revenir au Tableau : la tuile le reflète au relevé suivant (≤ 5 s), pas après 30 s.
 - [ ] Présence en cours : la tuile passe à « Présence » à l'heure dite, et en sort à la fin, sans relancer l'appli.
+
+## Semaines A / B (fork, 2026-12-22)
+
+Idée reprise d'upstream 2.19.0, réécrite pour le fork ; la clé écrite sur l'appareil (`hestia_wk_<canal>`) garde
+volontairement le même format, pour qu'un appareil partagé avec l'appli d'origine montre les mêmes semaines.
+Vérifié par les tests unitaires (`PlanningWeekTest`) et sur `tools/fake_shelly_https.py`, qui gère désormais
+`Schedule.*` et `KVS.*` (les programmes ne s'y exécutent pas). Les points marqués **vrai appareil** en demandent un.
+
+- [ ] Créer un planning « Semaine A » : le choix « En cours : Semaine A » apparaît en haut des plannings ;
+  `KVS.GetMany` montre `hestia_wk_0` = `{"cur":"a","a":[n,n],"b":[]}`.
+- [ ] Créer un planning « Semaine B » aux mêmes heures : accepté (pas de conflit entre A et B), affiché
+  « Semaine B · inactif, une autre semaine est en cours », ses deux programmes sont `enable:false`.
+- [ ] Un planning « Toutes les semaines » aux mêmes heures qu'un planning A : refusé pour conflit.
+- [ ] Passer en semaine B hors de tout créneau : pas de confirmation ; les programmes A passent à `enable:false`,
+  les B à `enable:true`, la clé à `"cur":"b"`.
+- [ ] **Vrai appareil** — passer en B pendant un planning A en cours : confirmation « la prise sera éteinte tout de
+  suite », puis la prise s'éteint ; passer vers une semaine dont un planning couvre l'heure : elle s'allume.
+- [ ] **Vrai appareil** — couper le Wi-Fi de la prise au milieu d'une bascule : message « La semaine n'a pas été changée… »,
+  et `Schedule.List` retrouve l'état d'avant.
+- [ ] Modifier un planning B (heure) : il reste en semaine B, la clé porte ses nouveaux numéros et plus les anciens.
+- [ ] Mettre en pause un planning B puis le reprendre : il revient en semaine B.
+- [ ] Supprimer le dernier planning de semaine : la clé `hestia_wk_0` disparaît, le choix de la semaine aussi.
+- [ ] Supprimer un programme d'un planning de semaine depuis l'interface web, rouvrir Configurer : journal
+  « Semaines @ … : numéros disparus retirés de la clé ».
+- [ ] Remplir l'appareil à 20 programmes (10 plannings, toutes sorties confondues) : « Ajouter » est grisé avec
+  « Cet appareil est plein… ».
+- [ ] Tableau : la feuille rapide d'une prise avec plannings de semaine montre le même choix ; il est grisé pendant
+  la bascule ; il est absent pour une prise vue par le repli Cloud.
+- [ ] Bloc multiprises : chaque sortie a sa propre semaine (`hestia_wk_0`, `hestia_wk_1`…).
+- [ ] Mise à jour depuis une version précédente avec un planning en pause : il est toujours là (base v22 → v23).
+- [ ] **Vrai appareil, avec upstream Hestia ≥ 2.19.0 sur un autre téléphone** : les deux applis montrent les mêmes semaines.

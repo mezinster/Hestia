@@ -12,7 +12,11 @@ Ce que fait le script :
     certificat, son origine (réutilisé / généré) et son empreinte SHA-256 (même format que
     l'appli) sont affichés au démarrage ; --rotate-cert en régénère un nouveau pour tester
     « certificat changé ».
-  - méthodes gérées : Shelly.GetDeviceInfo, Shelly.GetComponents, Switch.GetStatus, Switch.Set.
+  - méthodes gérées : Shelly.GetDeviceInfo, Shelly.GetComponents, Switch.GetStatus, Switch.Set ;
+    depuis le lot « semaines A / B » : Schedule.List/Create/Update/Delete (20 programmes au plus,
+    numéros libres réutilisés, comme un vrai appareil), KVS.GetMany/Set/Delete, Script.List (vide)
+    et Shelly.GetStatus (horloge). Les programmes ne s'exécutent pas : ils servent à essayer la
+    liste des plannings, les semaines et la limite de l'appareil, pas les allumages à l'heure.
 
 Options du lot C2 (mot de passe) :
   --password PW        protège /rpc par une authentification digest SHA-256 réelle (RFC 7616),
@@ -49,6 +53,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE = {"output": False}
+JOBS = {}  # id -> programme (Schedule.*), gardé en mémoire le temps du lancement
+KVS = {}  # clé -> valeur (KVS.*)
+MAX_JOBS = 20
 DEVICE_ID = "shellyfake-AABBCCDDEEFF"
 MAC = "AABBCCDDEEFF"
 
@@ -157,6 +164,47 @@ def handle_rpc(method, params):
         was_on = STATE["output"]
         STATE["output"] = bool((params or {}).get("on", False))
         return {"was_on": was_on}, None
+    params = params or {}
+    if method == "Shelly.GetStatus":
+        now = time.localtime()
+        return {"sys": {"unixtime": int(time.time()), "time": "%02d:%02d" % (now.tm_hour, now.tm_min)}, "switch:0": switch_status()}, None
+    if method == "Script.List":
+        return {"scripts": []}, None
+    if method == "Schedule.List":
+        return {"jobs": [JOBS[i] for i in sorted(JOBS)], "rev": len(JOBS)}, None
+    if method == "Schedule.Create":
+        if len(JOBS) >= MAX_JOBS:
+            return None, {"code": -105, "message": "Reached the maximum %d of jobs" % MAX_JOBS}
+        new_id = next(i for i in range(1, MAX_JOBS + 1) if i not in JOBS)  # numéros libres réutilisés
+        JOBS[new_id] = {"id": new_id, "enable": bool(params.get("enable", True)),
+                        "timespec": params.get("timespec", ""), "calls": params.get("calls", [])}
+        return {"id": new_id, "rev": len(JOBS)}, None
+    if method in ("Schedule.Update", "Schedule.Delete"):
+        job_id = params.get("id")
+        if job_id not in JOBS:
+            return None, {"code": -103, "message": "Job %s not found" % job_id}
+        if method == "Schedule.Delete":
+            del JOBS[job_id]
+        else:
+            for field in ("enable", "timespec", "calls"):
+                if field in params:
+                    JOBS[job_id][field] = params[field]
+        return {"rev": len(JOBS)}, None
+    if method == "KVS.GetMany":
+        prefix = str(params.get("match", "*")).rstrip("*")
+        items = [{"key": k, "etag": "fake", "value": v} for k, v in sorted(KVS.items()) if k.startswith(prefix)]
+        return {"items": items, "offset": 0, "total": len(items)}, None
+    if method == "KVS.Set":
+        value = params.get("value")
+        if len(json.dumps(value, separators=(",", ":"))) > 254:
+            return None, {"code": -103, "message": "Value too long"}
+        KVS[params.get("key")] = value
+        return {"etag": "fake", "rev": len(KVS)}, None
+    if method == "KVS.Delete":
+        if params.get("key") not in KVS:
+            return None, {"code": -105, "message": "Key not found"}
+        del KVS[params.get("key")]
+        return {"rev": len(KVS)}, None
     return None, {"code": -103, "message": "Unknown method " + str(method)}
 
 
