@@ -175,11 +175,11 @@ La signature locale lit `HESTIA_FORK_*` dans `~/.gradle/gradle.properties`.
 
 ## 6. Base Room
 
-Le fork utilise la version 22 de la base (variateurs `isLight` en v18, volets `isCover` en v19, événements de volet
+Le fork utilise la version 23 de la base (variateurs `isLight` en v18, volets `isCover` en v19, événements de volet
 en pause `paused_cover_events` en v20, empreintes de certificat HTTPS en v21, notifications par appareil
-`notifyMask` en v22). Depuis le 2026-10-29, le fork ne fusionne plus le code amont : le schéma est propre au fork,
+`notifyMask` en v22, semaine A / B d'un planning en pause `PausedPlanning.week` en v23). Depuis le 2026-10-29, le fork ne fusionne plus le code amont : le schéma est propre au fork,
 numéroté indépendamment de celui de l'amont. Une fonctionnalité amont qui touche la base est réécrite sous forme
-d'une nouvelle migration du fork (v23 et suivantes), jamais fusionnée.
+d'une nouvelle migration du fork (v24 et suivantes), jamais fusionnée.
 
 ## 7. Tests des scripts
 

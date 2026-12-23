@@ -174,11 +174,11 @@ Local signing reads `HESTIA_FORK_*` from `~/.gradle/gradle.properties`.
 
 ## 6. Room database
 
-The fork uses database version 22 (dimmers `isLight` in v18, shutters `isCover` in v19, paused
+The fork uses database version 23 (dimmers `isLight` in v18, shutters `isCover` in v19, paused
 shutter events `paused_cover_events` in v20, HTTPS certificate pins in v21, per-device notifications
-`notifyMask` in v22). Since 2026-10-29 the fork no longer merges upstream code: the schema is the fork's own,
+`notifyMask` in v22, week A / B of a paused planning `PausedPlanning.week` in v23). Since 2026-10-29 the fork no longer merges upstream code: the schema is the fork's own,
 numbered independently of upstream's. An upstream feature that needs a database change is re-implemented as a
-new fork migration (v23 and later), never merged.
+new fork migration (v24 and later), never merged.
 
 ## 7. Script tests
 

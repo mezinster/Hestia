@@ -6,6 +6,65 @@ Changes in each unofficial test build of this fork, written for testers. The rel
 `fork/<version>` tag publish the section of the same name (`## <version>`); without one, they fall
 back to the list of commits.
 
+## 2.18.0-fork.4
+
+Installs over 2.18.0-fork.3 (same "Hestia (test)" app, your devices and settings are kept). Brings
+over the most useful additions of upstream Hestia 2.19 to 3.3, rewritten for the fork: week A / B
+plannings, "Skip next time", and a round of reliability fixes.
+
+### Week A / B plannings (new)
+
+- A planning can run **every week**, only in **Week A** or only in **Week B** (chips in the planning
+  dialog).
+- You choose the week in use yourself, at the top of the plannings in Configure or in the Dashboard's
+  quick sheet. It **never alternates on its own**.
+- Switching weeks asks for confirmation when it would switch the outlet on or off right away.
+- The choice is stored on the device, in the same format as upstream Hestia.
+
+### Skip next time (new)
+
+- Configure → a recurring planning that is not running has a **Skip next time** button. The next
+  window does not run, then the planning resumes by itself, even with the app closed.
+- The row shows "Next window skipped · resumes …" and the button becomes **Cancel the skip**.
+- It needs one free program on the device; changing the planning's times, days or week cancels the
+  skip.
+
+### Plannings
+
+- A planning on a **full device** (20 programs) can now be edited: it is rewritten in place instead
+  of being refused. Creating one on a full device gives a clear message.
+- A planning **disabled from the device's web interface** is shown as disabled, and no longer
+  notified or counted as running.
+- A one-time planning removes its own programs from the device once it has ended.
+- Saving a planning is no longer cut short when you leave the screen, and a failed save puts back
+  what was there.
+
+### Smoke detectors and ntfy
+
+- A real smoke alarm is sent with **urgent priority**, and only once when several devices relay it.
+- Changing a detector's settings no longer leaves a moment without its webhooks.
+- A fresh install, or one restored from a backup, no longer strips ntfy from devices before you have
+  set ntfy up in it.
+
+### Other improvements
+
+- Timer: if the outlet did not start as requested you are told, and it is **never left on without
+  its automatic cut-off** (it is switched back off; if that fails too, the message says so).
+- Firmware: the update banner is clearer, and updating or restarting explains that it only works on
+  the local network.
+- The Dashboard reads plannings from the devices less often.
+- Presence simulation and button timers use the device's local day (fixes a wrong day around
+  midnight in some time zones).
+- Backups are checked in full before anything is imported: a damaged file changes nothing.
+
+### Good to know
+
+- None of this has been **tested on real hardware yet**: it was checked with unit tests and a
+  simulated device. Feedback is very welcome — see the
+  [tester guide](https://github.com/mezinster/Hestia/blob/fork/main/docs/fork/TESTING.md).
+- The app's local database is upgraded on first launch. Going back to 2.18.0-fork.3 afterwards
+  requires uninstalling "Hestia (test)" first.
+
 ## 2.18.0-fork.3
 
 Installs over 2.16.1-fork.2 (same "Hestia (test)" app, your devices and settings are kept). Brings

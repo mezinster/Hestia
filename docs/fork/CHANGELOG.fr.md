@@ -6,6 +6,67 @@ Les changements de chaque version de test non officielle de ce fork, rédigés p
 notes de Release d'un tag `fork/<version>` publient la section du même nom (`## <version>`) ; à
 défaut, elles reprennent la liste des commits.
 
+## 2.18.0-fork.4
+
+S'installe par-dessus 2.18.0-fork.3 (même appli « Hestia (test) », tes appareils et réglages sont
+conservés). Reprend les ajouts les plus utiles de Hestia 2.19 à 3.3 (amont), réécrits pour le fork :
+plannings en semaine A / B, « Passer la prochaine fois » et une série de correctifs de fiabilité.
+
+### Plannings en semaine A / B (nouveau)
+
+- Un planning peut tourner **toutes les semaines**, seulement en **Semaine A** ou seulement en
+  **Semaine B** (puces dans la fenêtre du planning).
+- Tu choisis toi-même la semaine en cours, en haut des plannings dans Configurer ou dans le panneau
+  rapide du Tableau. Elle **n'alterne jamais toute seule**.
+- Changer de semaine demande une confirmation quand cela allume ou éteint la prise tout de suite.
+- Le choix est stocké sur l'appareil, au même format que Hestia (amont).
+
+### Passer la prochaine fois (nouveau)
+
+- Configurer → un planning récurrent qui n'est pas en cours a un bouton **Passer la prochaine fois**.
+  Le prochain créneau n'a pas lieu, puis le planning reprend tout seul, même appli fermée.
+- La ligne affiche « Prochain créneau passé · reprise … » et le bouton devient **Annuler le saut**.
+- Il faut un programme libre sur l'appareil ; modifier les heures, les jours ou la semaine du
+  planning annule le saut.
+
+### Plannings
+
+- Un planning sur un **appareil plein** (20 programmes) peut maintenant être modifié : il est réécrit
+  sur place au lieu d'être refusé. En créer un sur un appareil plein donne un message clair.
+- Un planning **désactivé depuis l'interface web de l'appareil** est affiché comme désactivé, et
+  n'est plus notifié ni compté comme en cours.
+- Un planning ponctuel retire lui-même ses programmes de l'appareil une fois terminé.
+- L'enregistrement d'un planning n'est plus interrompu quand tu quittes l'écran, et un
+  enregistrement raté remet ce qui était en place.
+
+### Détecteurs de fumée et ntfy
+
+- Une vraie alarme fumée est envoyée en **priorité urgente**, et une seule fois quand plusieurs
+  appareils la relaient.
+- Modifier les réglages d'un détecteur ne laisse plus un instant sans ses webhooks.
+- Une installation neuve, ou restaurée depuis une sauvegarde, ne retire plus ntfy des appareils
+  avant que tu y aies configuré ntfy.
+
+### Autres améliorations
+
+- Minuterie : si la prise n'a pas démarré comme demandé, tu en es averti, et elle n'est **jamais
+  laissée allumée sans sa coupure automatique** (elle est rééteinte ; si cela échoue aussi, le
+  message le dit).
+- Firmware : le bandeau de mise à jour est plus clair, et la mise à jour ou le redémarrage
+  expliquent qu'ils ne fonctionnent que sur le réseau local.
+- Le Tableau lit moins souvent les plannings sur les appareils.
+- La simulation de présence et les minuteries à bouton utilisent le jour local de l'appareil
+  (corrige un mauvais jour autour de minuit dans certains fuseaux horaires).
+- Une sauvegarde est vérifiée en entier avant tout import : un fichier abîmé ne change rien.
+
+### Bon à savoir
+
+- Rien de tout cela n'a **encore été testé sur du vrai matériel** : vérifié par des tests unitaires
+  et un appareil simulé. Tes retours sont les bienvenus — voir le
+  [guide du testeur](https://github.com/mezinster/Hestia/blob/fork/main/docs/fork/TESTING.fr.md).
+- La base locale de l'appli est mise à niveau au premier lancement. Revenir ensuite à 2.18.0-fork.3
+  demande de désinstaller « Hestia (test) » d'abord.
+
 ## 2.18.0-fork.3
 
 S'installe par-dessus 2.16.1-fork.2 (même appli « Hestia (test) », tes appareils et réglages sont
