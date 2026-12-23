@@ -535,6 +535,42 @@ class ShellyRpcClient @Inject constructor(
             ScheduleDeleteResult.serializer(),
         )
 
+    /**
+     * Active ou désactive un programme sans rien toucher d'autre — même geste que l'interrupteur
+     * de l'interface web de l'appareil. Sert à la bascule de semaine A / B.
+     */
+    suspend fun scheduleSetEnable(ip: String, id: Int, enable: Boolean): RpcResult<ScheduleDeleteResult> =
+        call(
+            ip,
+            "Schedule.Update",
+            buildJsonObject {
+                put("id", id)
+                put("enable", enable)
+            },
+            ScheduleDeleteResult.serializer(),
+        )
+
+    // --- KVS : petit stockage clé/valeur de l'appareil (semaines A / B, voir WeekCodec) ---
+
+    /** Toutes les clés correspondant à [match] (ex. `hestia_wk_*`), en un appel ; aucune n'est pas une erreur. */
+    suspend fun kvsGetMany(ip: String, match: String): RpcResult<JsonObject> =
+        call(ip, "KVS.GetMany", buildJsonObject { put("match", match) }, JsonObject.serializer())
+
+    suspend fun kvsSet(ip: String, key: String, value: JsonElement): RpcResult<JsonObject> =
+        call(
+            ip,
+            "KVS.Set",
+            buildJsonObject {
+                put("key", key)
+                put("value", value)
+            },
+            JsonObject.serializer(),
+        )
+
+    /** Renvoie une erreur si la clé n'existe pas : n'appeler que pour une clé lue juste avant. */
+    suspend fun kvsDelete(ip: String, key: String): RpcResult<JsonObject> =
+        call(ip, "KVS.Delete", buildJsonObject { put("key", key) }, JsonObject.serializer())
+
     /** Appel `HTTP.Request` (POST vers ntfy), partagé entre `Schedule.Create` et les scripts. */
     private fun ntfyCall(topic: String, title: String?, body: String): JsonObject = buildJsonObject {
         put("method", "HTTP.Request")
@@ -916,6 +952,8 @@ class ShellyRpcClient @Inject constructor(
          */
         val QUIET_ON_SUCCESS = setOf(
             "Switch.GetStatus", "Light.GetStatus", "Cover.GetStatus", "Schedule.List", "Script.List", "Script.GetCode", "Shelly.GetStatus",
+            // Lecture des semaines A / B, à chaque relecture des plannings.
+            "KVS.GetMany",
         )
         const val MAX_COMPONENT_PAGES = 32
         const val HTTPS_PORT = 443

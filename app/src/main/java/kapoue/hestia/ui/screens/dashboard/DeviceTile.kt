@@ -56,6 +56,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kapoue.hestia.R
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.ui.components.WeekSelector
 import kapoue.hestia.core.util.formatCountdown
 import kapoue.hestia.core.util.formatPower
 import kapoue.hestia.core.util.formatTimeRange
@@ -944,6 +948,9 @@ fun ChannelQuickSheet(
     onCustom: () -> Unit,
     onOpenDetail: () -> Unit,
     onDismiss: () -> Unit,
+    /** Bascule de semaine A / B en cours sur ce canal. */
+    weekSwitching: Boolean = false,
+    onSwitchWeek: (PlanningWeek) -> Unit = {},
 ) {
     val colors = MaterialTheme.stateColors
     val activePlanning = remember(tile.plannings, elapsedNow) { tile.plannings.firstOrNull { it.isActiveNow() } }
@@ -955,11 +962,19 @@ fun ChannelQuickSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // Défilable : avec le choix de la semaine en plus des accès rapides, le contenu
+                // peut dépasser un petit écran.
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(text = tile.device.name, style = MaterialTheme.typography.titleMedium)
+            // Semaine A / B : seulement si ce canal a des plannings de semaine, et seulement en
+            // local (une tuile vue par le repli Cloud ne peut pas écrire sur l'appareil).
+            tile.currentWeek?.takeIf { (tile.status as? TileStatus.Online)?.viaCloud == false }?.let { week ->
+                WeekSelector(current = week, switching = weekSwitching, onSelect = onSwitchWeek)
+            }
 
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Column {

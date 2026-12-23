@@ -243,3 +243,13 @@ val MIGRATION_21_22 = object : Migration(21, 22) {
         db.execSQL("ALTER TABLE devices ADD COLUMN notifyMask INTEGER NOT NULL DEFAULT 63")
     }
 }
+
+/**
+ * v22 → v23 : semaine A / B d'un planning mis en pause (fork, 2026-12-22), pour qu'il la retrouve
+ * à la reprise. Colonne nullable : absence = toutes les semaines, comportement inchangé.
+ */
+val MIGRATION_22_23 = object : Migration(22, 23) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE paused_plannings ADD COLUMN week TEXT")
+    }
+}

@@ -46,6 +46,14 @@ import kapoue.hestia.di.ApplicationScope
 import kapoue.hestia.domain.model.CloudInfo
 import kapoue.hestia.domain.model.CreatePlanningResult
 import kapoue.hestia.domain.model.TimerStartResult
+import kapoue.hestia.domain.model.PlanningState
+import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.domain.model.WeekSwitchResult
+import kapoue.hestia.domain.model.jobsEnabledAfterWrite
+import kapoue.hestia.domain.model.neverSameWeek
+import kapoue.hestia.domain.model.weekSwitchEffects
+import kapoue.hestia.data.rpc.WeekCodec
+import kapoue.hestia.data.rpc.WeekPlan
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.FirmwareCheckResult
 import kapoue.hestia.domain.model.LedNightModeState
@@ -1520,14 +1528,39 @@ class DeviceRepository @Inject constructor(
      * nettoyage se fait à l'occasion de la prochaine lecture) — n'arrive jamais pour une
      * simulation de présence, qui ne peut pas être Unique.
      */
-    suspend fun getPlannings(device: Device): RpcResult<List<Planning>> {
+    suspend fun getPlannings(device: Device): RpcResult<List<Planning>> = when (val state = getPlanningState(device)) {
+        is RpcResult.Success -> RpcResult.Success(state.value.plannings)
+        is RpcResult.RpcError -> state
+        is RpcResult.Failure -> state
+    }
+
+    /**
+     * Comme [getPlannings], avec ce qui entoure la liste : la semaine A / B en cours du canal et
+     * le nombre de programmes encore libres sur l'appareil (voir [PlanningState]).
+     */
+    suspend fun getPlanningState(device: Device): RpcResult<PlanningState> {
         // Appareils démo : aucun réseau (évite un timeout par tuile fictive à chaque relevé) —
         // planning/présence factices pour illustrer ces deux états, voir demoPlannings.
-        if (device.ipAddress.startsWith(DEMO_IP_PREFIX)) return RpcResult.Success(demoPlannings(device))
+        if (device.ipAddress.startsWith(DEMO_IP_PREFIX)) return RpcResult.Success(PlanningState(demoPlannings(device)))
         val (ip, r) = withIp(device) { i -> rpcClient.scheduleList(i) }
+        var currentWeek: PlanningWeek? = null
+        var freeJobs = PlanningState.MAX_SCHEDULE_JOBS
         val native = when (r) {
             is RpcResult.Success -> {
-                val all = reconstructPlannings(r.value.jobs, channelControlFor(device), device.switchId)
+                freeJobs = (PlanningState.MAX_SCHEDULE_JOBS - r.value.jobs.size).coerceAtLeast(0)
+                // Semaines A / B : relues sur l'appareil à chaque lecture, jamais stockées. Sans
+                // aucun programme, il n'y a rien à étiqueter : pas d'appel.
+                val weekPlan = if (r.value.jobs.isEmpty()) {
+                    null
+                } else {
+                    when (val weeks = readWeekPlan(ip, device.switchId, r.value.jobs.map { it.id }.toSet())) {
+                        is RpcResult.Success -> weeks.value
+                        is RpcResult.RpcError -> return weeks
+                        is RpcResult.Failure -> return weeks
+                    }
+                }
+                currentWeek = weekPlan?.current
+                val all = reconstructPlannings(r.value.jobs, channelControlFor(device), device.switchId, weekPlan)
                 val (expired, active) = all.partition { it.isExpiredOnce() }
                 val toClean = expiredOnceGuard.claim(ip, expired) { "${it.onJobId}#${it.offJobId}" }
                 if (toClean.isNotEmpty()) {
@@ -1551,7 +1584,9 @@ class DeviceRepository @Inject constructor(
         }
         // Présence = script `Switch` : jamais pour un variateur (lot C3).
         // Un volet n'a pas de script de présence non plus (Switch seulement).
-        if (!device.hasScripting || device.isLight || device.isCover) return RpcResult.Success(native)
+        if (!device.hasScripting || device.isLight || device.isCover) {
+            return RpcResult.Success(PlanningState(native, currentWeek, freeJobs))
+        }
         val presence = getPresenceWindows(device).getOrNull().orEmpty().map { w ->
             Planning(
                 startHour = w.startHour, startMinute = w.startMinute,
@@ -1559,7 +1594,101 @@ class DeviceRepository @Inject constructor(
                 days = w.days, marginMinutes = w.marginMinutes,
             )
         }
-        return RpcResult.Success((native + presence).sortedWith(planningDisplayOrder))
+        return RpcResult.Success(PlanningState((native + presence).sortedWith(planningDisplayOrder), currentWeek, freeJobs))
+    }
+
+    /**
+     * Semaines A / B du canal [switchId] telles que notées sur l'appareil, ou `null` s'il n'en a
+     * pas. La liste est ramenée aux programmes encore présents ([jobIds]) : l'appareil réattribue
+     * les numéros libres, un numéro resté dans la clé après une suppression faite ailleurs (son
+     * interface web) étiquetterait un jour un tout autre planning. Quand la clé en contenait, elle
+     * est corrigée sur l'appareil dans la foulée (best-effort), comme le nettoyage d'un Unique passé.
+     *
+     * Appareil sans KVS ou clé illisible : traité comme sans semaines. Seule une panne réseau est
+     * une erreur — lire les plannings sans leurs semaines ferait passer un planning de la semaine
+     * B pour un planning coupé à la main.
+     */
+    private suspend fun readWeekPlan(ip: String, switchId: Int, jobIds: Set<Int>): RpcResult<WeekPlan?> {
+        val stored = when (val many = rpcClient.kvsGetMany(ip, WeekCodec.MATCH)) {
+            is RpcResult.Success -> WeekCodec.decodeMany(many.value)[switchId]
+            is RpcResult.RpcError -> null
+            is RpcResult.Failure -> return many
+        } ?: return RpcResult.Success(null)
+        val kept = stored.retainOnly(jobIds)
+        if (kept != stored) {
+            val healed = if (kept.isEmpty) rpcClient.kvsDelete(ip, WeekCodec.key(switchId)) else rpcClient.kvsSet(ip, WeekCodec.key(switchId), WeekCodec.encode(kept))
+            logger.info(DiagnosticLogger.RPC, "Semaines @ $ip#$switchId : numéros disparus retirés de la clé (${if (healed is RpcResult.Success) "fait" else "à refaire"})")
+        }
+        return RpcResult.Success(kept.takeUnless { it.isEmpty })
+    }
+
+    /**
+     * Réécrit la clé des semaines du canal [switchId] : relit les programmes et la clé, applique
+     * [change] à ce qui est noté (ou `null` s'il n'y a rien), n'écrit que si cela change quelque
+     * chose, et supprime la clé quand plus aucun planning n'a de semaine.
+     * @return faux si une lecture ou l'écriture a échoué : rien n'est alors garanti sur la clé.
+     */
+    private suspend fun rewriteWeekKey(ip: String, switchId: Int, change: (WeekPlan?) -> WeekPlan?): Boolean {
+        val jobIds = rpcClient.scheduleList(ip).getOrNull()?.jobs?.map { it.id }?.toSet() ?: return false
+        val stored = when (val many = rpcClient.kvsGetMany(ip, WeekCodec.MATCH)) {
+            is RpcResult.Success -> WeekCodec.decodeMany(many.value)[switchId]
+            is RpcResult.RpcError -> null
+            is RpcResult.Failure -> return false
+        }
+        val updated = change(stored?.retainOnly(jobIds))?.retainOnly(jobIds)
+        return when {
+            updated == null || updated.isEmpty -> stored == null || rpcClient.kvsDelete(ip, WeekCodec.key(switchId)) is RpcResult.Success
+            updated == stored -> true
+            else -> rpcClient.kvsSet(ip, WeekCodec.key(switchId), WeekCodec.encode(updated)) is RpcResult.Success
+        }
+    }
+
+    /**
+     * Change la semaine A / B en cours du canal : les programmes de la semaine quittée sont
+     * désactivés, ceux de [target] activés, puis la clé de l'appareil notée. Tout se passe sur
+     * l'appareil ; une fois fait, il joue la semaine choisie, appli fermée.
+     *
+     * Ordre choisi pour qu'une bascule interrompue ne laisse jamais la prise dans un état sans
+     * issue : si un planning de la semaine quittée est en cours, la prise est **éteinte d'abord**
+     * (son extinction va être désactivée : elle resterait allumée sans fin prévue). À la moindre
+     * erreur ensuite, tout ce qui a été changé est remis comme avant, prise rallumée comprise.
+     * Un planning de [target] dont le créneau couvre l'heure actuelle est démarré à la fin, comme
+     * à la création d'un planning.
+     */
+    suspend fun switchWeek(device: Device, target: PlanningWeek): WeekSwitchResult = planningWrite {
+        val state = (getPlanningState(device) as? RpcResult.Success)?.value ?: return@planningWrite WeekSwitchResult.NotSwitched
+        val from = state.currentWeek
+        if (from == null || from == target) return@planningWrite WeekSwitchResult.Done
+        val ip = currentIp(device)
+        fun jobsOf(week: PlanningWeek) = state.plannings.filter { it.week == week }.flatMap { listOfNotNull(it.offJobId, it.onJobId) }
+        val effects = weekSwitchEffects(state.plannings, target, LocalDateTime.now())
+        logger.info(DiagnosticLogger.RPC, "Semaine ${device.ipAddress}#${device.switchId} : $from → $target")
+
+        if (effects.stops != null && setChannelAt(ip, device, on = false) !is RpcResult.Success) {
+            return@planningWrite WeekSwitchResult.NotSwitched
+        }
+        val changed = mutableListOf<Pair<Int, Boolean>>() // (programme, état d'avant)
+        var failed = false
+        for ((ids, enable) in listOf(jobsOf(from) to false, jobsOf(target) to true)) {
+            for (id in ids) {
+                if (failed) break
+                if (rpcClient.scheduleSetEnable(ip, id, enable) is RpcResult.Success) changed += id to !enable else failed = true
+            }
+        }
+        if (!failed && !rewriteWeekKey(ip, device.switchId) { it?.copy(current = target) }) failed = true
+        if (failed) {
+            // Retour en arrière, dans l'ordre inverse ; la prise est rallumée si on l'avait éteinte.
+            var restored = true
+            for ((id, before) in changed.asReversed()) {
+                if (rpcClient.scheduleSetEnable(ip, id, before) !is RpcResult.Success) restored = false
+            }
+            if (effects.stops != null && setChannelAt(ip, device, on = true) !is RpcResult.Success) restored = false
+            logger.warn(DiagnosticLogger.RPC, "Semaine ${device.ipAddress}#${device.switchId} : bascule interrompue, ${if (restored) "état d'avant rétabli" else "retour en arrière incomplet"}")
+            return@planningWrite if (restored) WeekSwitchResult.NotSwitched else WeekSwitchResult.Incomplete
+        }
+        // Best-effort, comme à la création : la bascule elle-même est faite.
+        if (effects.starts != null) setChannelAt(ip, device, on = true)
+        WeekSwitchResult.Done
     }
 
     /**
@@ -1591,7 +1720,7 @@ class DeviceRepository @Inject constructor(
      * (garanti à la création), l'appariement reste sans ambiguïté pour les plannings créés par Hestia.
      * Un éventuel second appel `Script.Start` (job allumage) donne [Planning.cutoffScriptId].
      */
-    private fun reconstructPlannings(jobs: List<ScheduleJob>, control: ChannelControl, channelId: Int): List<Planning> {
+    private fun reconstructPlannings(jobs: List<ScheduleJob>, control: ChannelControl, channelId: Int, weeks: WeekPlan? = null): List<Planning> {
         data class Ev(val jobId: Int, val minutes: Int, val on: Boolean, val days: Set<Int>, val date: LocalDate?, val scriptId: Int?, val enable: Boolean)
         val events = jobs.mapNotNull { job ->
             val call = job.actionFor(control, channelId) ?: return@mapNotNull null
@@ -1620,6 +1749,8 @@ class DeviceRepository @Inject constructor(
                 days = on.days, onJobId = on.jobId, offJobId = match.jobId, date = on.date,
                 // L'allumage décide si le créneau a lieu : c'est son interrupteur qui fait foi.
                 cutoffScriptId = on.scriptId, enabled = on.enable,
+                // Semaine A / B : jamais pour un Unique (une date précise, toujours joué).
+                week = if (on.date == null) weeks?.weekOf(on.jobId) else null,
             )
         }
         return plannings.sortedWith(planningDisplayOrder)
@@ -1656,8 +1787,10 @@ class DeviceRepository @Inject constructor(
         date: LocalDate? = null,
         cutoffThresholdW: Int? = null,
         marginMinutes: Int? = null,
+        /** Semaine A ou B (planning précis récurrent seulement), `null` = toutes les semaines. */
+        week: PlanningWeek? = null,
     ): CreatePlanningResult = planningWrite {
-        createPlanningNow(device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+        createPlanningNow(device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes, week)
     }
 
     /**
@@ -1679,28 +1812,35 @@ class DeviceRepository @Inject constructor(
         date: LocalDate?,
         cutoffThresholdW: Int?,
         marginMinutes: Int?,
+        requestedWeek: PlanningWeek?,
     ): CreatePlanningResult {
         // Filet de sécurité (lot C3) : l'interface ne propose jamais présence ni coupure pour un variateur.
         if (!planningRequestAllowed(device, cutoffThresholdW, marginMinutes)) return CreatePlanningResult.Error
+        // Une semaine n'a de sens que pour un planning précis récurrent.
+        val week = requestedWeek.takeIf { date == null && marginMinutes == null }
         // Un Unique déjà révolu serait créé sur l'appareil puis supprimé quelques secondes après
         // par le nettoyage automatique (getPlannings) — sans retour à l'utilisateur. On le refuse net.
         if (date != null && !onceEndAt(startHour, startMinute, endHour, endMinute, date).isAfter(LocalDateTime.now())) {
             return CreatePlanningResult.PastOnce
         }
-        val existing = when (val r = getPlannings(device)) {
+        val state = when (val r = getPlanningState(device)) {
             is RpcResult.Success -> r.value
             is RpcResult.RpcError -> return CreatePlanningResult.Error
             is RpcResult.Failure -> return CreatePlanningResult.Error
         }
+        val existing = state.plannings
         if (marginMinutes == null && existing.count { !it.isPresence } >= MAX_PLANNINGS) {
             return CreatePlanningResult.LimitReached
         }
+        // Limite réelle de l'appareil : 20 programmes, partagés par toutes ses sorties.
+        if (marginMinutes == null && state.deviceFull) return CreatePlanningResult.DeviceProgramsFull
 
         val startMin = startHour * 60 + startMinute
         val endMin = endHour * 60 + endMinute
         val conflictDays = date?.let { setOf(cronDayOf(it)) } ?: days
         val newIntervals = ScheduleCodec.weeklyIntervals(startMin, endMin, conflictDays)
-        existing.firstOrNull { p ->
+        // Un planning de la semaine A et un de la semaine B ne tournent jamais ensemble.
+        existing.filterNot { neverSameWeek(week, it.week) }.firstOrNull { p ->
             ScheduleCodec.intervalsOverlap(newIntervals, ScheduleCodec.weeklyIntervals(p.startMinutes, p.endMinutes, p.conflictDays()))
         }?.let { return CreatePlanningResult.Conflict(it) }
 
@@ -1735,12 +1875,25 @@ class DeviceRepository @Inject constructor(
             null
         }
 
-        val jobs = createPlanningJobs(ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId)
+        // Premier planning de semaine du canal : sa semaine devient la semaine en cours.
+        val enabled = jobsEnabledAfterWrite(week, state.currentWeek, previous = null)
+        val jobs = createPlanningJobs(
+            ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId, enabled = enabled,
+        )
         if (jobs == null) {
             scriptId?.let { rpcClient.scriptDelete(ip, it) }
             return CreatePlanningResult.Error
         }
-        applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
+        if (week != null) {
+            val ids = listOf(jobs.first, jobs.second)
+            if (!rewriteWeekKey(ip, device.switchId) { (it ?: WeekPlan(week)).with(week, ids) }) {
+                // Sans sa semaine notée, il passerait pour un planning de toutes les semaines : annulé.
+                ids.forEach { rpcClient.scheduleDelete(ip, it) }
+                scriptId?.let { rpcClient.scriptDelete(ip, it) }
+                return CreatePlanningResult.Error
+            }
+        }
+        if (enabled) applyIfAlreadyActive(ip, device, startHour, startMinute, endHour, endMinute, days, date)
         // Même raison que côté présence ci-dessus : un planning tout juste créé/modifié n'a
         // jamais été désactivé pour aujourd'hui. Sans effet pour un Unique (jamais marqué désactivé).
         appPreferences.clearPlanningDisabledToday(device.id)
@@ -2015,8 +2168,13 @@ class DeviceRepository @Inject constructor(
         date: LocalDate? = null,
         cutoffThresholdW: Int? = null,
         marginMinutes: Int? = null,
+        /**
+         * Semaine A / B voulue. Par défaut celle de [old] : toutes les réécritures à l'identique
+         * (resynchronisation ntfy, mise à niveau) gardent ainsi la semaine sans y penser.
+         */
+        week: PlanningWeek? = old.week,
     ): CreatePlanningResult = planningWrite {
-        updatePlanningNow(device, old, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes)
+        updatePlanningNow(device, old, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, marginMinutes, week)
     }
 
     private suspend fun updatePlanningNow(
@@ -2030,9 +2188,11 @@ class DeviceRepository @Inject constructor(
         date: LocalDate?,
         cutoffThresholdW: Int?,
         marginMinutes: Int?,
+        requestedWeek: PlanningWeek?,
     ): CreatePlanningResult {
         // Filet de sécurité (lot C3) : l'interface ne propose jamais présence ni coupure pour un variateur.
         if (!planningRequestAllowed(device, cutoffThresholdW, marginMinutes)) return CreatePlanningResult.Error
+        val week = requestedWeek.takeIf { date == null && marginMinutes == null }
         // Seuil de l'ancien planning non relu : l'appelant n'a pas pu le recopier, réécrire
         // supprimerait la coupure sans rien dire (voir Planning.thresholdUnread).
         if (old.thresholdUnread) {
@@ -2042,11 +2202,15 @@ class DeviceRepository @Inject constructor(
         if (date != null && !onceEndAt(startHour, startMinute, endHour, endMinute, date).isAfter(LocalDateTime.now())) {
             return CreatePlanningResult.PastOnce
         }
-        val existing = when (val r = getPlannings(device)) {
+        val state = when (val r = getPlanningState(device)) {
             is RpcResult.Success -> r.value
             is RpcResult.RpcError -> return CreatePlanningResult.Error
             is RpcResult.Failure -> return CreatePlanningResult.Error
         }
+        val existing = state.plannings
+        // La nouvelle réalisation est créée avant de retirer l'ancienne : il faut deux programmes
+        // libres le temps de l'échange (un seul suffirait seulement en remplaçant sur place).
+        if (marginMinutes == null && state.deviceFull) return CreatePlanningResult.DeviceProgramsFull
         // Un passage présence → précis consomme un nouveau programme cron : à vérifier contre la
         // limite (jamais nécessaire dans les autres cas, le compte de programmes cron ne peut pas
         // augmenter : précis → précis remplace à l'identique, tout le reste libère un programme).
@@ -2058,7 +2222,7 @@ class DeviceRepository @Inject constructor(
         // Conflit avec les AUTRES plannings uniquement (on s'exclut soi-même).
         val conflictDays = date?.let { setOf(cronDayOf(it)) } ?: days
         val newIntervals = ScheduleCodec.weeklyIntervals(startMin, endMin, conflictDays)
-        existing.filterNot { it.isSameEntryAs(old) }
+        existing.filterNot { it.isSameEntryAs(old) || neverSameWeek(week, it.week) }
             .firstOrNull { p ->
                 ScheduleCodec.intervalsOverlap(newIntervals, ScheduleCodec.weeklyIntervals(p.startMinutes, p.endMinutes, p.conflictDays()))
             }
@@ -2106,7 +2270,7 @@ class DeviceRepository @Inject constructor(
 
         // Un planning désactivé depuis l'interface web de l'appareil le reste après réécriture
         // (modification, resynchronisation ntfy, mise à niveau) : Hestia ne le réactive jamais seul.
-        val keepEnabled = old.enabled
+        val keepEnabled = jobsEnabledAfterWrite(week, state.currentWeek, previous = old.takeUnless { it.isPresence })
         val jobs = createPlanningJobs(
             ip, device, startHour, startMinute, endHour, endMinute, days, date, cutoffThresholdW, scriptId, enabled = keepEnabled,
         )
@@ -2114,6 +2278,21 @@ class DeviceRepository @Inject constructor(
             // Un script réutilisé appartient encore à l'ancien planning, resté en place : on le garde.
             if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
             return CreatePlanningResult.Error
+        }
+        // Clé des semaines avant de retirer l'ancienne réalisation : anciens numéros retirés,
+        // nouveaux étiquetés. Si elle échoue, les nouveaux programmes sont annulés et l'ancien
+        // planning reste intact.
+        if (week != null || old.week != null) {
+            val oldIds = listOfNotNull(old.onJobId, old.offJobId)
+            val newIds = listOf(jobs.first, jobs.second)
+            val written = rewriteWeekKey(ip, device.switchId) { stored ->
+                (stored ?: week?.let { WeekPlan(it) })?.without(oldIds)?.with(week, newIds)
+            }
+            if (!written) {
+                newIds.forEach { rpcClient.scheduleDelete(ip, it) }
+                if (reusedScriptId == null) scriptId?.let { rpcClient.scriptDelete(ip, it) }
+                return CreatePlanningResult.Error
+            }
         }
         // Nouveaux programmes en place : retirer l'ancienne réalisation.
         if (old.isPresence) {
@@ -2194,6 +2373,9 @@ class DeviceRepository @Inject constructor(
         first.errorOrNull()?.let { return it }
         rpcClient.scheduleDelete(ip, offJobId).errorOrNull()?.let { return it }
         planning.cutoffScriptId?.let { rpcClient.scriptStop(ip, it); rpcClient.scriptDelete(ip, it) }
+        // Ses numéros quittent la clé des semaines (qui disparaît avec le dernier planning de
+        // semaine). Best-effort : la prochaine lecture le refait si besoin (voir readWeekPlan).
+        if (planning.week != null) rewriteWeekKey(ip, device.switchId) { it }
         if (planning.isActiveNow()) {
             setChannelAt(ip, device, on = false)
         }
@@ -2221,7 +2403,9 @@ class DeviceRepository @Inject constructor(
         }
         // Désactivé sur l'appareil : le mémo de pause ne retient pas cet état, la reprise le
         // recréerait actif. Il ne tourne déjà pas ; l'écran ne propose pas la pause.
-        if (!planning.enabled) {
+        // Un planning de semaine désactivé est le plus souvent celui de l'autre semaine, état
+        // normal : il se met en pause et retrouve sa semaine à la reprise.
+        if (!planning.enabled && planning.week == null) {
             logger.warn(DiagnosticLogger.RPC, "Planning ${planning.onJobId} (${device.name}) : désactivé sur l'appareil, pause refusée")
             return@planningWrite RpcResult.Failure(RpcFailure.MALFORMED_RESPONSE)
         }
@@ -2238,6 +2422,7 @@ class DeviceRepository @Inject constructor(
                     date = planning.date?.toString(),
                     cutoffThresholdW = planning.cutoffThresholdW,
                     marginMinutes = planning.marginMinutes,
+                    week = planning.week?.name,
                 ),
             )
         }
@@ -2255,6 +2440,7 @@ class DeviceRepository @Inject constructor(
         val result = createPlanningNow(
             device, paused.startHour, paused.startMinute, paused.endHour, paused.endMinute,
             days, date, paused.cutoffThresholdW, paused.marginMinutes,
+            paused.week?.let { name -> PlanningWeek.entries.firstOrNull { it.name == name } },
         )
         if (result is CreatePlanningResult.Success) {
             pausedPlanningDao.delete(paused)

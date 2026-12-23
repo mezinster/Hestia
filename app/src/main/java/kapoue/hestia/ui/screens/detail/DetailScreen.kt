@@ -84,7 +84,13 @@ import kapoue.hestia.data.rpc.ScheduleCodec
 import kapoue.hestia.domain.model.CreatePlanningResult
 import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.domain.model.isOffWeek
+import kapoue.hestia.domain.model.weekSwitchEffects
 import kapoue.hestia.domain.model.isActiveNow
+import kapoue.hestia.ui.components.WeekSelector
+import kapoue.hestia.ui.components.WeekSwitchConfirmDialog
+import kapoue.hestia.ui.components.weekLabel
 import kapoue.hestia.ui.components.StatusBadge
 import kapoue.hestia.ui.components.TimeWheelPicker
 import kapoue.hestia.ui.components.ValueWheelPicker
@@ -98,6 +104,7 @@ import kapoue.hestia.ui.screens.dashboard.formatLastContact
 import kapoue.hestia.ui.theme.stateColors
 import kotlinx.coroutines.delay
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -125,6 +132,16 @@ fun DetailScreen(
     val cutoffToReview by viewModel.cutoffToReview.collectAsStateWithLifecycle()
     val activeIp by viewModel.activeIp.collectAsStateWithLifecycle()
     val plannings by viewModel.plannings.collectAsStateWithLifecycle()
+    val currentWeek by viewModel.currentWeek.collectAsStateWithLifecycle()
+    val deviceProgramsFull by viewModel.deviceProgramsFull.collectAsStateWithLifecycle()
+    val weekSwitching by viewModel.weekSwitching.collectAsStateWithLifecycle()
+    val weekSwitchMessage by viewModel.weekSwitchMessage.collectAsStateWithLifecycle()
+    // Bascule de semaine qui allume ou éteint la prise : en attente de confirmation.
+    var weekToConfirm by remember { mutableStateOf<PlanningWeek?>(null) }
+    // Les autres bascules partent tout de suite.
+    val requestWeek: (PlanningWeek) -> Unit = { target ->
+        if (weekSwitchEffects(plannings, target, LocalDateTime.now()).changesOutput) weekToConfirm = target else viewModel.switchWeek(target)
+    }
     val addPlanningResult by viewModel.addPlanningResult.collectAsStateWithLifecycle()
     val pausedPlannings by viewModel.pausedPlannings.collectAsStateWithLifecycle()
     val resumePlanningError by viewModel.resumePlanningError.collectAsStateWithLifecycle()
@@ -156,6 +173,13 @@ fun DetailScreen(
         coverError?.let {
             Toast.makeText(context, resources.getString(it.res), Toast.LENGTH_LONG).show()
             viewModel.consumeCoverError()
+        }
+    }
+
+    LaunchedEffect(weekSwitchMessage) {
+        weekSwitchMessage?.let {
+            Toast.makeText(context, it.res, Toast.LENGTH_LONG).show()
+            viewModel.consumeWeekSwitchMessage()
         }
     }
 
@@ -300,6 +324,10 @@ fun DetailScreen(
                 HorizontalDivider()
                 PlanningSection(
                     plannings = plannings,
+                    currentWeek = currentWeek,
+                    weekSwitching = weekSwitching,
+                    deviceFull = deviceProgramsFull,
+                    onSwitchWeek = requestWeek,
                     presenceDisabledToday = presenceDisabledToday,
                     planningDisabledToday = planningDisabledToday,
                     onEdit = { p ->
@@ -382,6 +410,10 @@ fun DetailScreen(
                 HorizontalDivider()
                 PlanningSection(
                     plannings = plannings,
+                    currentWeek = currentWeek,
+                    weekSwitching = weekSwitching,
+                    deviceFull = deviceProgramsFull,
+                    onSwitchWeek = requestWeek,
                     presenceDisabledToday = presenceDisabledToday,
                     planningDisabledToday = planningDisabledToday,
                     onEdit = { p ->
@@ -464,16 +496,28 @@ fun DetailScreen(
         onDeletePaused = { viewModel.deletePausedCoverEvent(it) },
     )
 
+    weekToConfirm?.let { target ->
+        WeekSwitchConfirmDialog(
+            target = target,
+            effects = weekSwitchEffects(plannings, target, LocalDateTime.now()),
+            onConfirm = {
+                viewModel.switchWeek(target)
+                weekToConfirm = null
+            },
+            onDismiss = { weekToConfirm = null },
+        )
+    }
+
     if (showAddPlanning || editingPlanning != null) {
         AddPlanningDialog(
             initial = editingPlanning,
             result = addPlanningResult,
             hasCutoff = device?.isLight != true && (device?.hasScripting ?: false) && (device?.hasPowerMetering ?: false),
             hasPresence = device?.isLight != true && (device?.hasScripting ?: false),
-            onValidate = { sh, sm, eh, em, days, date, thresholdW, marginMinutes ->
+            onValidate = { sh, sm, eh, em, days, date, thresholdW, marginMinutes, week ->
                 val edit = editingPlanning
-                if (edit != null) viewModel.updatePlanning(edit, sh, sm, eh, em, days, date, thresholdW, marginMinutes)
-                else viewModel.addPlanning(sh, sm, eh, em, days, date, thresholdW, marginMinutes)
+                if (edit != null) viewModel.updatePlanning(edit, sh, sm, eh, em, days, date, thresholdW, marginMinutes, week)
+                else viewModel.addPlanning(sh, sm, eh, em, days, date, thresholdW, marginMinutes, week)
             },
             onDismiss = {
                 showAddPlanning = false
@@ -769,6 +813,10 @@ private const val DEFAULT_PLANNING_THRESHOLD_W = 10
 @Composable
 private fun PlanningSection(
     plannings: List<Planning>,
+    currentWeek: PlanningWeek?,
+    weekSwitching: Boolean,
+    deviceFull: Boolean,
+    onSwitchWeek: (PlanningWeek) -> Unit,
     presenceDisabledToday: Boolean,
     planningDisabledToday: Boolean,
     onEdit: (Planning) -> Unit,
@@ -785,6 +833,10 @@ private fun PlanningSection(
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
         )
+        // Choix de la semaine : seulement quand ce canal a des plannings de semaine A ou B.
+        if (currentWeek != null) {
+            WeekSelector(current = currentWeek, switching = weekSwitching, onSelect = onSwitchWeek)
+        }
         if (plannings.isEmpty() && pausedPlannings.isEmpty()) {
             Text(
                 text = stringResource(R.string.planning_empty),
@@ -795,6 +847,7 @@ private fun PlanningSection(
             plannings.forEach { p ->
                 PlanningRow(
                     p,
+                    currentWeek = currentWeek,
                     isActive = p.isActiveNow() &&
                         !(p.isPresence && presenceDisabledToday) &&
                         !(!p.isPresence && !p.once && planningDisabledToday),
@@ -807,14 +860,15 @@ private fun PlanningSection(
         // Le plafond ne concerne que les programmes cron : une simulation de présence n'en
         // consomme aucun (voir DeviceRepository.MAX_PLANNINGS).
         val atLimit = plannings.count { !it.isPresence } >= 10
-        OutlinedButton(onClick = onAdd, enabled = !atLimit) {
+        OutlinedButton(onClick = onAdd, enabled = !atLimit && !deviceFull) {
             Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.size(4.dp))
             Text(stringResource(R.string.planning_add))
         }
-        if (atLimit) {
+        if (atLimit || deviceFull) {
             Text(
-                text = stringResource(R.string.planning_limit_reached),
+                // Appareil plein avant ce canal : ses 20 programmes sont partagés par toutes ses sorties.
+                text = stringResource(if (atLimit) R.string.planning_limit_reached else R.string.planning_device_full),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -833,7 +887,17 @@ private fun PlanningSection(
 }
 
 @Composable
-private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Unit, onDelete: () -> Unit, onPause: () -> Unit) {
+private fun PlanningRow(
+    planning: Planning,
+    currentWeek: PlanningWeek?,
+    isActive: Boolean,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onPause: () -> Unit,
+) {
+    // Planning de la semaine qui n'est pas en cours : désactivé, et c'est normal — dit autrement
+    // qu'un planning coupé à la main depuis l'interface web de l'appareil.
+    val offWeek = planning.isOffWeek(currentWeek)
     // Mise en avant du planning qui pilote réellement la prise en ce moment (2026-08-17) — même
     // couleur que sur le Tableau, cohérence du vocabulaire visuel (Présence et Planifié ont
     // chacun la leur depuis le 2026-08-22). Jamais de couleur seule : le petit texte « En cours »
@@ -888,7 +952,17 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (!planning.enabled) {
+            planning.week?.let { week ->
+                Text(
+                    text = stringResource(
+                        if (offWeek) R.string.planning_row_off_week else R.string.planning_row_week,
+                        stringResource(weekLabel(week)),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (!planning.enabled && !offWeek) {
                 Text(
                     text = stringResource(R.string.planning_row_disabled_on_device),
                     style = MaterialTheme.typography.bodySmall,
@@ -903,7 +977,7 @@ private fun PlanningRow(planning: Planning, isActive: Boolean, onEdit: () -> Uni
                 )
             }
         }
-        IconButton(onClick = onPause, enabled = !planning.thresholdUnread && planning.enabled) {
+        IconButton(onClick = onPause, enabled = !planning.thresholdUnread && (planning.enabled || offWeek)) {
             Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.planning_pause))
         }
         IconButton(onClick = onDelete) {
@@ -919,6 +993,7 @@ private fun PausedPlanning.toDisplayPlanning(): Planning = Planning(
     date = date?.let { LocalDate.parse(it) },
     cutoffThresholdW = cutoffThresholdW,
     marginMinutes = marginMinutes,
+    week = week?.let { name -> PlanningWeek.entries.firstOrNull { it.name == name } },
 )
 
 @Composable
@@ -1031,6 +1106,7 @@ private fun createPlanningResultMessage(result: CreatePlanningResult): String? =
     )
     CreatePlanningResult.PastOnce -> stringResource(R.string.planning_error_past)
     CreatePlanningResult.LimitReached -> stringResource(R.string.planning_limit_reached)
+    CreatePlanningResult.DeviceProgramsFull -> stringResource(R.string.planning_device_full)
     CreatePlanningResult.ScriptLimitReached -> stringResource(R.string.planning_script_limit_reached)
     CreatePlanningResult.ThresholdUnread -> stringResource(R.string.planning_error_threshold_unread)
     CreatePlanningResult.Error -> stringResource(R.string.planning_error_generic)
@@ -1051,7 +1127,7 @@ private fun AddPlanningDialog(
     result: CreatePlanningResult?,
     hasCutoff: Boolean,
     hasPresence: Boolean,
-    onValidate: (Int, Int, Int, Int, Set<Int>, LocalDate?, Int?, Int?) -> Unit,
+    onValidate: (Int, Int, Int, Int, Set<Int>, LocalDate?, Int?, Int?, PlanningWeek?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var startHour by remember { mutableStateOf(initial?.startHour ?: 9) }
@@ -1074,6 +1150,8 @@ private fun AddPlanningDialog(
     // Simulation de présence : marge aléatoire, jamais Unique, jamais de coupure sur seuil.
     var presenceEnabled by remember { mutableStateOf(initial?.marginMinutes != null) }
     var margin by remember { mutableStateOf(initial?.marginMinutes ?: 20) }
+    // Semaine A / B : planning précis récurrent seulement (ni Unique, ni présence).
+    var week by remember { mutableStateOf(initial?.week) }
     val effectiveDays = if (everyDay) setOf(0, 1, 2, 3, 4, 5, 6) else days
 
     val startMin = startHour * 60 + startMinute
@@ -1194,6 +1272,31 @@ private fun AddPlanningDialog(
                 }
             }
 
+            // Semaine A / B : masquée pour un Unique et pour une simulation de présence.
+            if (!once && !presenceEnabled) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.planning_week_dialog_label), style = MaterialTheme.typography.bodyMedium)
+                    // FlowRow : trois puces ne tiennent pas sur une ligne dans toutes les langues.
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = week == null,
+                            onClick = { week = null },
+                            label = { Text(stringResource(R.string.planning_week_all)) },
+                        )
+                        PlanningWeek.entries.forEach { w ->
+                            FilterChip(selected = week == w, onClick = { week = w }, label = { Text(stringResource(weekLabel(w))) })
+                        }
+                    }
+                    if (week != null) {
+                        Text(
+                            text = stringResource(R.string.planning_week_dialog_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             // Simulation de présence : masquée pendant Unique (mutuellement exclusifs).
             if (hasPresence && !once) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -1264,6 +1367,7 @@ private fun AddPlanningDialog(
                         if (once) onceDate else null,
                         if (hasCutoff && !presenceEnabled && cutoffEnabled) cutoffThreshold else null,
                         if (hasPresence && presenceEnabled) margin else null,
+                        week.takeIf { !once && !presenceEnabled },
                     )
                 },
                 modifier = Modifier.fillMaxWidth(),
