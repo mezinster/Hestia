@@ -26,6 +26,7 @@ import kapoue.hestia.domain.model.DeviceType
 import kapoue.hestia.domain.model.shouldReloadCoverEvents
 import kapoue.hestia.domain.model.Planning
 import kapoue.hestia.domain.model.PlanningWeek
+import kapoue.hestia.domain.model.SkipResult
 import kapoue.hestia.domain.model.WeekSwitchResult
 import kapoue.hestia.ui.common.UserMessage
 import kapoue.hestia.ui.common.toUserMessageOrNull
@@ -158,11 +159,39 @@ class DetailViewModel @Inject constructor(
     private val _weekSwitching = MutableStateFlow(false)
     val weekSwitching: StateFlow<Boolean> = _weekSwitching.asStateFlow()
 
+    /** Message d'une bascule de semaine ou d'un saut de créneau qui n'a pas abouti, montré une fois. */
     private val _weekSwitchMessage = MutableStateFlow<UserMessage?>(null)
     val weekSwitchMessage: StateFlow<UserMessage?> = _weekSwitchMessage.asStateFlow()
 
     fun consumeWeekSwitchMessage() {
         _weekSwitchMessage.value = null
+    }
+
+    /** « Passer la prochaine fois » sur [planning] (voir [DeviceRepository.skipNextSlot]), puis relit l'appareil. */
+    fun skipNext(planning: Planning) {
+        viewModelScope.launch {
+            val dev = repository.getDevice(deviceId) ?: return@launch
+            logger.info(DiagnosticLogger.UI, "Passer la prochaine fois demandé (planning ${planning.onJobId}, ${dev.ipAddress}#${dev.switchId})")
+            when (repository.skipNextSlot(dev, planning)) {
+                SkipResult.Done -> Unit
+                SkipResult.NotApplicable -> _weekSwitchMessage.value = UserMessage(R.string.planning_skip_not_applicable)
+                SkipResult.DeviceFull -> _weekSwitchMessage.value = UserMessage(R.string.planning_skip_device_full)
+                SkipResult.Failed -> _weekSwitchMessage.value = UserMessage(R.string.planning_skip_failed)
+            }
+            loadPlannings(dev)
+        }
+    }
+
+    /** Annule le saut de [planning] : il reprend tout de suite. */
+    fun cancelSkip(planning: Planning) {
+        viewModelScope.launch {
+            val dev = repository.getDevice(deviceId) ?: return@launch
+            logger.info(DiagnosticLogger.UI, "Annulation du saut demandée (planning ${planning.onJobId}, ${dev.ipAddress}#${dev.switchId})")
+            if (repository.cancelSkip(dev, planning) !is RpcResult.Success) {
+                _weekSwitchMessage.value = UserMessage(R.string.planning_skip_failed)
+            }
+            loadPlannings(dev)
+        }
     }
 
     /** Change la semaine en cours du canal (voir [DeviceRepository.switchWeek]), puis relit l'appareil. */

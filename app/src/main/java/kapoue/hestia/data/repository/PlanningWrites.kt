@@ -2,7 +2,11 @@ package kapoue.hestia.data.repository
 
 import kapoue.hestia.data.rpc.model.ScheduleJob
 import kapoue.hestia.data.rpc.model.ScriptEntry
+import kapoue.hestia.data.rpc.ScheduleCodec
 import kapoue.hestia.data.rpc.model.ScheduleCall
+import kapoue.hestia.domain.model.Planning
+import kapoue.hestia.domain.model.PlanningSkip
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
@@ -56,4 +60,41 @@ fun onceSelfCleaningCalls(offCalls: List<ScheduleCall>, onJobId: Int, offJobId: 
     val kept = offCalls.filterNot { it.method == "Schedule.Delete" }
     val deletes = listOf(onJobId, offJobId).map { id -> ScheduleCall("Schedule.Delete", buildJsonObject { put("id", id) }) }
     return kept + deletes
+}
+
+/**
+ * Appels du programme de reprise d'un créneau passé : réactiver chaque programme de [reEnable]
+ * (extinction d'abord, comme partout), puis supprimer le programme de reprise lui-même ([selfId],
+ * connu seulement une fois le programme créé — `null` pour le premier jet, sans cette suppression).
+ */
+fun resumeCalls(reEnable: List<Int>, selfId: Int?): List<ScheduleCall> =
+    reEnable.map { id ->
+        ScheduleCall("Schedule.Update", buildJsonObject { put("id", id); put("enable", true) })
+    } + listOfNotNull(selfId?.let { ScheduleCall("Schedule.Delete", buildJsonObject { put("id", it) }) })
+
+/**
+ * Rattache à chaque planning son programme de reprise, s'il en a un. Un programme de reprise se
+ * reconnaît à trois choses : il ne commande aucun canal (uniquement des appels `Schedule.*`), il
+ * se supprime lui-même, et son heure est datée. Il vise l'allumage du planning par un
+ * `Schedule.Update … enable:true`. Tout le reste est ignoré : rien n'est supposé d'un programme
+ * qu'Hestia ne reconnaît pas.
+ */
+fun attachSkips(plannings: List<Planning>, jobs: List<ScheduleJob>): List<Planning> {
+    val skips = jobs.mapNotNull { job ->
+        if (job.calls.isEmpty() || job.calls.any { !it.method.startsWith("Schedule.") }) return@mapNotNull null
+        val deletesItself = job.calls.any { it.method == "Schedule.Delete" && it.params?.get("id")?.jsonPrimitive?.intOrNull == job.id }
+        if (!deletesItself) return@mapNotNull null
+        val parsed = ScheduleCodec.parse(job.timespec) ?: return@mapNotNull null
+        val date = parsed.date ?: return@mapNotNull null
+        val targets = job.calls
+            .filter { it.method == "Schedule.Update" && it.params?.get("enable")?.jsonPrimitive?.booleanOrNull == true }
+            .mapNotNull { it.params?.get("id")?.jsonPrimitive?.intOrNull }
+        targets to PlanningSkip(job.id, date.atTime(parsed.hour, parsed.minute))
+    }
+    if (skips.isEmpty()) return plannings
+    return plannings.map { p ->
+        val onId = p.onJobId ?: return@map p
+        val skip = skips.firstOrNull { (targets, _) -> onId in targets }?.second ?: return@map p
+        p.copy(skip = skip)
+    }
 }

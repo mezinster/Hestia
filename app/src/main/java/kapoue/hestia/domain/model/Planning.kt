@@ -58,6 +58,12 @@ data class Planning(
      * planning de la semaine qui n'est pas en cours a ses programmes désactivés : [enabled] faux.
      */
     val week: PlanningWeek? = null,
+    /**
+     * Prochain créneau passé (« Passer la prochaine fois »), ou null. Le planning est alors
+     * désactivé sur l'appareil ([enabled] faux) jusqu'à [PlanningSkip.resumeAt], où un petit
+     * programme posé à côté le réactive puis se supprime — tout se fait sur l'appareil.
+     */
+    val skip: PlanningSkip? = null,
 ) {
     val startMinutes: Int get() = startHour * 60 + startMinute
     val endMinutes: Int get() = endHour * 60 + endMinute

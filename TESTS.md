@@ -563,3 +563,37 @@ Vérifié par les tests unitaires (`PlanningWeekTest`) et sur `tools/fake_shelly
 - [ ] Bloc multiprises : chaque sortie a sa propre semaine (`hestia_wk_0`, `hestia_wk_1`…).
 - [ ] Mise à jour depuis une version précédente avec un planning en pause : il est toujours là (base v22 → v23).
 - [ ] **Vrai appareil, avec upstream Hestia ≥ 2.19.0 sur un autre téléphone** : les deux applis montrent les mêmes semaines.
+
+## Passer la prochaine fois, et modification sur appareil plein (fork, 2026-12-22)
+
+Idées reprises d'upstream 3.0.0 et 3.1.0, réécrites pour le fork. Vérifié par les tests unitaires
+(`PlanningSkipTest`) ; `tools/fake_shelly_https.py` permet d'essayer les écrans et de lire les programmes posés,
+mais il ne les exécute pas : les points **vrai appareil** demandent une vraie prise.
+
+**Passer la prochaine fois**
+
+- [ ] Planning récurrent hors de son créneau : bouton « Passer la prochaine fois », confirmation avec le jour et
+  l'heure du créneau. Après validation : ligne « Prochain créneau passé · reprise … », le planning n'est plus « en cours »
+  à l'heure dite ; `Schedule.List` montre ses deux programmes `enable:false` et un troisième programme daté
+  (fin du créneau + 1 min) avec deux `Schedule.Update … enable:true` puis un `Schedule.Delete` de lui-même.
+- [ ] Pendant le créneau d'un planning : le bouton est grisé. Unique et présence : pas de bouton.
+- [ ] Annuler le saut : les deux programmes repassent à `enable:true`, le programme de reprise disparaît.
+- [ ] **Vrai appareil** — laisser passer l'heure de reprise, appli fermée : les deux programmes sont réactivés et le
+  programme de reprise a disparu ; le créneau suivant a bien lieu.
+- [ ] **Vrai appareil** — prise débranchée à l'heure de reprise, puis rebranchée : à l'ouverture de Configurer, journal
+  « reprise du … manquée, planning … réactivé ».
+- [ ] Planning passé, puis changement du sujet ntfy (réécriture à l'identique) : le saut est toujours là, sur les
+  nouveaux numéros de programmes.
+- [ ] Planning passé, puis modification de son heure : le saut disparaît, le planning est actif.
+- [ ] Planning de semaine A passé, puis passage en semaine B : son programme de reprise est retiré ; il ne se
+  réactive pas tout seul pendant la semaine B.
+- [ ] Supprimer ou mettre en pause un planning passé : le programme de reprise est retiré avec lui.
+- [ ] Appareil à 20 programmes : « Passer un créneau demande un programme libre… ».
+
+**Modifier un planning sur un appareil plein**
+
+- [ ] Appareil à 20 programmes : modifier l'heure d'un planning → enregistré ; `Schedule.List` montre les **mêmes**
+  numéros de programmes avec la nouvelle heure.
+- [ ] **Vrai appareil** — couper le Wi-Fi de la prise au milieu de cette modification : message d'erreur, et les deux
+  programmes sont revenus à leur ancienne heure (journal « programmes remis comme avant »).
+- [ ] Appareil plein, changer une présence en planning précis : refusé avec « Cet appareil est plein… ».

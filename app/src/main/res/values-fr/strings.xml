@@ -495,6 +495,15 @@
     <string name="planning_week_switch_confirm">Changer</string>
     <string name="planning_week_switch_failed">La semaine n\'a pas été changée : la prise n\'a pas répondu. Réessaie.</string>
     <string name="planning_week_switch_incomplete">Le changement a été interrompu et n\'a pas pu être entièrement annulé. Vérifie les plannings de cette prise et si elle est allumée.</string>
+    <string name="planning_skip_next">Passer la prochaine fois</string>
+    <string name="planning_skip_cancel">Annuler le saut</string>
+    <string name="planning_skip_title">Passer la prochaine fois ?</string>
+    <string name="planning_skip_message">Le créneau %2$s de %1$s n\'aura pas lieu. Le planning reprend ensuite tout seul, même appli fermée.</string>
+    <string name="planning_skip_confirm">Passer</string>
+    <string name="planning_row_skipped">Prochain créneau passé · reprise %1$s</string>
+    <string name="planning_skip_not_applicable">Rien à passer : ce planning est en cours, désactivé ou déjà passé.</string>
+    <string name="planning_skip_device_full">Passer un créneau demande un programme libre et cet appareil est plein (20 programmes). Supprime d\'abord un planning.</string>
+    <string name="planning_skip_failed">Rien n\'a été modifié : la prise n\'a pas répondu. Réessaie.</string>
     <string name="planning_script_limit_reached">Cet appareil n\'a plus de place pour un script de coupure de plus. Enregistre le planning sans seuil, ou supprime un planning qui en a un.</string>
     <string name="planning_error_threshold_unread">Le seuil de coupure de ce planning n\'a pas pu être relu sur la prise : rien n\'a été modifié. Rouvre cet écran quand la prise répond, puis réessaie.</string>
     <string name="planning_row_threshold_unread">Seuil de coupure pas encore relu : modification et pause indisponibles pour l\'instant.</string>
